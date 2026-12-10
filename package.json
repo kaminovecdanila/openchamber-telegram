@@ -1,0 +1,20 @@
+{
+  "name": "openchamber-telegram",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Telegram для OpenChamber: выбираете проект и пишете руководителю прямо из Telegram",
+  "license": "MIT",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.9.0" },
+    "id": "telegram-bridge",
+    "name": "Telegram",
+    "icon": "telegram",
+    "contributes": {
+      "panel": { "entry": "panel/index.html", "mobile": true },
+      "service": { "entry": "service/main.js", "runtime": "host", "keepRunning": true, "provides": ["opencode"] },
+      "sessionEvents": { "events": ["turn-finished", "turn-failed", "permission-asked", "question-asked"], "content": true },
+      "sessionControl": { "content": true, "answers": true }
+    }
+  }
+}

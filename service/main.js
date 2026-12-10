@@ -1,0 +1,984 @@
+"use strict";
+var __create = Object.create;
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
+
+// src/service.js
+var import_node_http = __toESM(require("node:http"));
+var import_node_fs = __toESM(require("node:fs"));
+var import_node_path = __toESM(require("node:path"));
+var import_node_crypto = __toESM(require("node:crypto"));
+
+// ../node_modules/@openchamber/sdk/dist/scrollbar-style.js
+var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
+var GUEST_SCROLLBAR_CSS = `
+:root {
+  /* Quiet at rest like the app's own thumbs; hover gives a clear grab target. */
+  --oc-scrollbar-thumb: color-mix(in srgb, var(--oc-muted, currentColor) 18%, transparent);
+  --oc-scrollbar-thumb-hover: color-mix(in srgb, var(--oc-muted, currentColor) 36%, transparent);
+  scrollbar-gutter: stable;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+:hover, [${GUEST_SCROLLING_ATTRIBUTE}] {
+  scrollbar-color: var(--oc-scrollbar-thumb) transparent;
+}
+/* Chromium's standard scrollbar properties otherwise override its pseudo-elements. */
+@supports selector(::-webkit-scrollbar) {
+  *, :hover, [${GUEST_SCROLLING_ATTRIBUTE}] { scrollbar-width: auto; scrollbar-color: auto; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+  }
+  :hover::-webkit-scrollbar-thumb, [${GUEST_SCROLLING_ATTRIBUTE}]::-webkit-scrollbar-thumb { background: var(--oc-scrollbar-thumb); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--oc-scrollbar-thumb-hover); }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+}
+@media (forced-colors: active) {
+  *, :hover, [${GUEST_SCROLLING_ATTRIBUTE}] { scrollbar-color: auto; }
+  ::-webkit-scrollbar-thumb, ::-webkit-scrollbar-thumb:hover { background: CanvasText; }
+}
+`;
+function installGuestScrollbarActivity(doc) {
+  const root = doc.documentElement;
+  if (root.hasAttribute("data-oc-scrollbar-activity"))
+    return;
+  root.setAttribute("data-oc-scrollbar-activity", "");
+  const timers = /* @__PURE__ */ new WeakMap();
+  doc.addEventListener("scroll", (event) => {
+    const target = event.target === doc ? root : event.target;
+    if (!(target instanceof Element))
+      return;
+    if (!target.hasAttribute("data-oc-scrolling"))
+      target.setAttribute("data-oc-scrolling", "");
+    const pending = timers.get(target);
+    if (pending !== void 0)
+      clearTimeout(pending);
+    timers.set(target, setTimeout(() => {
+      timers.delete(target);
+      target.removeAttribute("data-oc-scrolling");
+    }, 1e3));
+  }, { capture: true, passive: true });
+}
+var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
+
+// ../node_modules/@openchamber/sdk/dist/manifest.js
+var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
+var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
+var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
+
+// ../node_modules/@openchamber/sdk/dist/session-events.js
+var GUEST_SESSION_EVENT_TYPES = [
+  "turn-finished",
+  "turn-failed",
+  "permission-asked",
+  "question-asked",
+  "turn-started",
+  "session-created",
+  "session-archived",
+  "session-deleted"
+];
+var SESSION_EVENTS_WIRE_VERSION = 1;
+var SESSION_EVENTS_IDLE_MS = 10 * 6e4;
+var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
+var isGuestSessionEventType = (value) => EVENT_TYPES.has(value);
+var readSessionEventRequest = (body) => {
+  let wire;
+  try {
+    const parsed = JSON.parse(body);
+    if (Object(parsed) !== parsed || parsed === null)
+      return null;
+    wire = parsed;
+  } catch {
+    return null;
+  }
+  const { v, requestId, event, content } = wire;
+  if (v !== SESSION_EVENTS_WIRE_VERSION)
+    return null;
+  if (String(requestId) !== requestId || requestId.length === 0)
+    return null;
+  if (Object(event) !== event || event === void 0)
+    return null;
+  const { id, type, at, session, project, linked, permission, question } = event;
+  if (String(id) !== id || id.length === 0)
+    return null;
+  if (String(type) !== type || !isGuestSessionEventType(type))
+    return null;
+  if (!Number.isFinite(at))
+    return null;
+  if (Object(session) !== session || session === void 0)
+    return null;
+  const sessionId = session.id;
+  if (String(sessionId) !== sessionId || sessionId.length === 0)
+    return null;
+  const parentId = session.parentId;
+  if (parentId !== null && (String(parentId) !== parentId || parentId.length === 0))
+    return null;
+  if (Object(project) !== project || project === void 0)
+    return null;
+  const directory = project.directory;
+  if (directory !== null && (String(directory) !== directory || directory.length === 0))
+    return null;
+  if (!Array.isArray(linked))
+    return null;
+  const request = {
+    v: SESSION_EVENTS_WIRE_VERSION,
+    requestId,
+    event: { id, type, at: Number(at), session: { id: sessionId, parentId }, project: { directory }, linked }
+  };
+  if (permission !== void 0) {
+    if (Object(permission) !== permission)
+      return null;
+    const permissionRequestId = permission.requestId;
+    if (String(permissionRequestId) !== permissionRequestId || permissionRequestId.length === 0)
+      return null;
+    request.event.permission = { requestId: permissionRequestId };
+  }
+  if (question !== void 0) {
+    if (Object(question) !== question)
+      return null;
+    const { kind, id: questionId } = question;
+    if (kind !== "form" && kind !== "page")
+      return null;
+    if (String(questionId) !== questionId || questionId.length === 0)
+      return null;
+    request.event.question = { kind, id: questionId };
+  }
+  if (content !== void 0) {
+    if (Object(content) !== content || content.type !== type)
+      return null;
+    request.content = content;
+  }
+  return request;
+};
+
+// ../node_modules/@openchamber/sdk/dist/service-host.js
+var SERVICE_HOST_PATH = "/service/call";
+var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
+var SERVICE_HOST_TIMEOUT_MS = 3e4;
+var SERVICE_SCHEDULE_IDLE_MS = 10 * 6e4;
+var MENTIONS_IDLE_MS = 10 * 6e4;
+var ServiceHostError = class extends Error {
+  code;
+  status;
+  constructor(message, code, status2) {
+    super(message);
+    this.name = "ServiceHostError";
+    this.code = code;
+    this.status = status2;
+  }
+};
+var createServiceHost = ({ env }) => {
+  const call = async (method, input) => {
+    const base = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV];
+    const token = env.OPENCHAMBER_SERVICE_TOKEN;
+    if (!base || !token)
+      throw new ServiceHostError("This service was not started by OpenChamber.", "HOST_UNAVAILABLE", 0);
+    let response;
+    try {
+      response = await fetch(`${base.replace(/\/+$/, "")}${SERVICE_HOST_PATH}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ method, input }),
+        signal: AbortSignal.timeout(SERVICE_HOST_TIMEOUT_MS)
+      });
+    } catch {
+      throw new ServiceHostError("OpenChamber did not answer.", "HOST_UNAVAILABLE", 0);
+    }
+    const body = await response.json().catch(() => null);
+    if (response.ok && body?.result !== void 0)
+      return body.result;
+    throw new ServiceHostError(body?.error?.message ?? `OpenChamber answered HTTP ${response.status}.`, body?.error?.code ?? "HOST_UNAVAILABLE", response.status);
+  };
+  return {
+    sessions: {
+      start: (input) => call("sessions.start", input),
+      send: (sessionId, prompt) => call("sessions.send", { sessionId, prompt }),
+      retry: (sessionId) => call("sessions.retry", { sessionId }),
+      status: (sessionId) => call("sessions.status", { sessionId }),
+      lastReply: (sessionId) => call("sessions.lastReply", { sessionId }),
+      stop: (sessionId) => call("sessions.stop", { sessionId }),
+      answerPermission: (sessionId, requestId, answer) => call("sessions.answerPermission", { sessionId, requestId, ...answer }),
+      answerForm: (sessionId, formId, values, message) => call("sessions.answerForm", { sessionId, formId, values, ...message === void 0 ? {} : { message } })
+    },
+    setInstructions: (directory, text) => call("instructions.set", { directory, text }),
+    emit: (topic, data) => call("panels.emit", { topic, data }),
+    readSettings: () => call("settings.read", {}).then(({ settings }) => settings),
+    needsConfiguration: (message) => call("status.set", { needsConfiguration: message }),
+    setMark: (target, mark) => call("marks.set", { target, mark }),
+    providerAccounts: {
+      list: () => call("providerAccounts.list", {}).then(({ providers }) => providers),
+      activate: (input) => call("providerAccounts.activate", input)
+    }
+  };
+};
+
+// ../node_modules/@openchamber/sdk/dist/contract.js
+var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
+var GUEST_GENERATE_LATE_KEEP_MS = 60 * 6e4;
+var HOST_REQUEST_ERROR_CODES = [
+  "HOST_UNAVAILABLE",
+  "HOST_TIMEOUT",
+  "HOST_REJECTED",
+  "DISCONNECTED",
+  "DISABLED",
+  "BAD_PATH",
+  "NO_INTEGRATION",
+  "NO_SERVICE",
+  "SERVICE_FAILED",
+  "REQUEST_FAILED",
+  "RESPONSE_TOO_LARGE",
+  "NO_SESSION",
+  "SESSION_BUSY",
+  "NOT_GRANTED",
+  "NO_DIRECTORY",
+  "NOT_FOUND",
+  "FILE_TOO_LARGE",
+  "DENIED",
+  "NO_MODEL",
+  "MODEL_FAILED",
+  "UNSUPPORTED"
+];
+var SERVICE_STATUS_VALUES = ["stopped", "starting", "ready", "failed"];
+var hostRequestErrorCodeSet = new Set(HOST_REQUEST_ERROR_CODES);
+var serviceStatusSet = new Set(SERVICE_STATUS_VALUES);
+var fileStatKindSet = new Set(GUEST_FILE_STAT_KINDS);
+
+// ../node_modules/@openchamber/sdk/dist/service-providers.js
+var BROWSER_CONTROL_ACTIONS = [
+  "browser.open",
+  "browser.snapshot",
+  "browser.click",
+  "browser.type",
+  "browser.select",
+  "browser.scroll",
+  "browser.back",
+  "browser.forward",
+  "browser.inspect",
+  "browser.capture",
+  "browser.resize",
+  "browser.close"
+];
+var BROWSER_PROVIDER_IDLE_MS = 10 * 6e4;
+var CONTROL_ACTIONS = new Set(BROWSER_CONTROL_ACTIONS);
+var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 6e4;
+var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 6e4;
+var TRACKER_PROVIDER_IDLE_MS = 10 * 6e4;
+var QUOTA_PROVIDER_IDLE_MS = 10 * 6e4;
+
+// ../node_modules/@openchamber/sdk/dist/service-surface.js
+var SURFACE_CONTROLLERS = ["none", "agent", "user"];
+var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
+
+// src/service.js
+var PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT);
+var TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN || "";
+var OC = (process.env.OPENCHAMBER_OPENCODE_URL || "").replace(/\/+$/, "");
+var DATA = process.env.OPENCHAMBER_SERVICE_DATA_DIR || process.cwd();
+var TG = (process.env.TELEGRAM_API_BASE || "https://api.telegram.org").replace(/\/+$/, "");
+var host = createServiceHost({ env: process.env });
+var TG_TEXT_MAX = 4e3;
+var MSG_MAP_MAX = 800;
+var ROLE = {
+  lead: "\u0420\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044C",
+  developer: "\u0420\u0430\u0437\u0440\u0430\u0431\u043E\u0442\u0447\u0438\u043A",
+  reviewer: "\u0420\u0435\u0432\u044C\u044E\u0435\u0440",
+  integrator: "\u0418\u043D\u0442\u0435\u0433\u0440\u0430\u0442\u043E\u0440",
+  tester: "\u0422\u0435\u0441\u0442\u0438\u0440\u043E\u0432\u0449\u0438\u043A",
+  explore: "\u041F\u043E\u0438\u0441\u043A",
+  general: "\u041F\u043E\u043C\u043E\u0449\u043D\u0438\u043A"
+};
+var STATE_FILE = import_node_path.default.join(DATA, "telegram.json");
+var state = { botToken: "", ownerId: null, pairCode: "", project: null, target: null, msgSession: {}, pending: null };
+try {
+  state = { ...state, ...JSON.parse(import_node_fs.default.readFileSync(STATE_FILE, "utf8")) };
+} catch {
+}
+if (!state.pairCode) state.pairCode = newCode();
+var save = () => {
+  try {
+    import_node_fs.default.mkdirSync(DATA, { recursive: true });
+    import_node_fs.default.writeFileSync(STATE_FILE + ".tmp", JSON.stringify(state, null, 2));
+    import_node_fs.default.renameSync(STATE_FILE + ".tmp", STATE_FILE);
+  } catch (e) {
+    log("\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435", e);
+  }
+};
+function newCode() {
+  return String(import_node_crypto.default.randomInt(1e5, 999999));
+}
+var status = { bot: null, lastError: "", polling: false };
+var log = (...a) => console.error("[telegram]", ...a);
+async function tg(method, body, { timeoutMs = 2e4 } = {}) {
+  if (!state.botToken) throw new Error("\u043D\u0435\u0442 \u0442\u043E\u043A\u0435\u043D\u0430 \u0431\u043E\u0442\u0430");
+  const r = await fetch(`${TG}/bot${state.botToken}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  const j = await r.json().catch(() => ({ ok: false, description: `HTTP ${r.status}` }));
+  if (!j.ok) {
+    const err = new Error(j.description || `Telegram: ${method} \u043D\u0435 \u0443\u0434\u0430\u043B\u0441\u044F`);
+    err.code = j.error_code;
+    throw err;
+  }
+  return j.result;
+}
+var esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+function chunks(text, max = TG_TEXT_MAX) {
+  const out = [];
+  let rest = String(text || "");
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n\n", max);
+    if (cut < max * 0.5) cut = rest.lastIndexOf("\n", max);
+    if (cut < max * 0.5) cut = rest.lastIndexOf(" ", max);
+    if (cut < max * 0.5) cut = max;
+    out.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\s+/, "");
+  }
+  if (rest) out.push(rest);
+  return out.length ? out : [""];
+}
+async function sendOwner({ html = "", body = "", buttons = null, sessionId = null }) {
+  if (!state.ownerId) return null;
+  const parts = chunks(body, TG_TEXT_MAX - html.length - 20);
+  let lastId = null;
+  for (let i = 0; i < parts.length; i++) {
+    const first = i === 0;
+    const last = i === parts.length - 1;
+    const text = (first && html ? html + (parts[i] ? "\n\n" : "") : "") + esc(parts[i]);
+    const msg = await tg("sendMessage", {
+      chat_id: state.ownerId,
+      text: text || "\u2026",
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      ...last && buttons ? { reply_markup: { inline_keyboard: buttons } } : {}
+    });
+    lastId = msg.message_id;
+    if (sessionId) rememberMsg(msg.message_id, sessionId);
+  }
+  return lastId;
+}
+function rememberMsg(messageId, sessionId) {
+  state.msgSession[messageId] = sessionId;
+  const keys = Object.keys(state.msgSession);
+  if (keys.length > MSG_MAP_MAX) for (const k of keys.slice(0, keys.length - MSG_MAP_MAX)) delete state.msgSession[k];
+  save();
+}
+var reply = (chatId, text, extra = {}) => tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true, ...extra });
+async function ocGet(p) {
+  if (!OC) throw new Error("\u043D\u0435\u0442 \u0434\u043E\u0441\u0442\u0443\u043F\u0430 \u043A OpenCode (\u0440\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u0435 \u0447\u0442\u0435\u043D\u0438\u0435 \u0441\u0435\u0441\u0441\u0438\u0439 \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u044F)");
+  const r = await fetch(OC + p, { headers: { Authorization: `Bearer ${TOKEN}`, Accept: "application/json" } });
+  if (!r.ok) throw new Error(`OpenCode ${r.status}`);
+  return r.json();
+}
+var listOf = (j) => Array.isArray(j) ? j : j && (j.data || j.items) || [];
+var sessionCache = /* @__PURE__ */ new Map();
+function normSession(s) {
+  if (!s || !s.id) return null;
+  const directory = s.directory || s.location && (s.location.directory || s.location.path) || null;
+  return {
+    id: s.id,
+    title: s.title || "\u0421\u0435\u0441\u0441\u0438\u044F",
+    agent: s.agent || null,
+    parentId: s.parentID || s.parentId || null,
+    projectId: s.projectID || s.projectId || null,
+    directory,
+    updated: s.time && (s.time.updated || s.time.created) || 0,
+    archived: !!(s.time && s.time.archived)
+  };
+}
+async function recentSessions(limit = 60) {
+  let raw;
+  try {
+    raw = await ocGet(`/api/session?limit=${limit}&order=desc`);
+  } catch {
+    raw = await ocGet("/api/session");
+  }
+  const list = listOf(raw).map(normSession).filter(Boolean);
+  for (const s of list) sessionCache.set(s.id, s);
+  return list.filter((s) => !s.archived).sort((a, b) => b.updated - a.updated);
+}
+async function sessionInfo(id) {
+  if (sessionCache.has(id)) return sessionCache.get(id);
+  try {
+    const s = normSession(await ocGet(`/api/session/${encodeURIComponent(id)}`));
+    if (s) sessionCache.set(id, s);
+    return s;
+  } catch {
+    return null;
+  }
+}
+var baseName = (d) => String(d || "").split(/[\\/]/).filter(Boolean).pop() || String(d || "");
+async function projects() {
+  const out = /* @__PURE__ */ new Map();
+  try {
+    for (const p of listOf(await ocGet("/api/project"))) {
+      const dir = p.worktree || p.directory || p.path;
+      if (!dir || dir === "/") continue;
+      out.set(p.id || dir, { id: p.id || null, directory: dir, name: p.name || baseName(dir), updated: p.time && (p.time.updated || p.time.initialized) || 0 });
+    }
+  } catch (e) {
+    log("\u043F\u0440\u043E\u0435\u043A\u0442\u044B:", e.message);
+  }
+  try {
+    for (const s of await recentSessions()) {
+      const key = s.projectId || s.directory;
+      if (!key) continue;
+      const p = out.get(key);
+      if (p) p.updated = Math.max(p.updated || 0, s.updated);
+      else if (s.directory) out.set(key, { id: s.projectId, directory: s.directory, name: baseName(s.directory), updated: s.updated });
+    }
+  } catch {
+  }
+  return [...out.values()].sort((a, b) => (b.updated || 0) - (a.updated || 0));
+}
+var inProject = (s, p) => !!p && (p.id && s.projectId === p.id || p.directory && s.directory && sameDir(s.directory, p.directory));
+var sameDir = (a, b) => String(a).replace(/[\\/]+$/, "").toLowerCase() === String(b).replace(/[\\/]+$/, "").toLowerCase();
+async function leadSession(p) {
+  const roots = (await recentSessions()).filter((s) => !s.parentId && inProject(s, p));
+  return roots.find((s) => s.agent === "lead") || roots[0] || null;
+}
+var HELP = [
+  "<b>\u041A\u0430\u043A \u0440\u0430\u0431\u043E\u0442\u0430\u0442\u044C</b>",
+  "1. /project \u2014 \u0432\u044B\u0431\u0440\u0430\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442.",
+  "2. \u041F\u0438\u0448\u0438\u0442\u0435 \u043E\u0431\u044B\u0447\u043D\u044B\u043C \u0442\u0435\u043A\u0441\u0442\u043E\u043C \u2014 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0443\u0439\u0434\u0451\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E \u044D\u0442\u043E\u0433\u043E \u043F\u0440\u043E\u0435\u043A\u0442\u0430.",
+  "",
+  "\u041E\u0442\u0432\u0435\u0442 \u043D\u0430 \u043A\u043E\u043D\u043A\u0440\u0435\u0442\u043D\u043E\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0431\u043E\u0442\u0430 (\u0441\u0432\u0430\u0439\u043F \u2192 \xAB\u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB) \u0443\u0445\u043E\u0434\u0438\u0442 \u0432 \u0442\u0443 \u0441\u0435\u0441\u0441\u0438\u044E, \u043E\u0442\u043A\u0443\u0434\u0430 \u043E\u043D\u043E \u043F\u0440\u0438\u0448\u043B\u043E.",
+  "",
+  "/new \u2014 \u043D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 (\u043D\u043E\u0432\u0430\u044F \u0441\u0435\u0441\u0441\u0438\u044F \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F) \u0432 \u0442\u0435\u043A\u0443\u0449\u0435\u043C \u043F\u0440\u043E\u0435\u043A\u0442\u0435",
+  "/sessions \u2014 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435 \u0441\u0435\u0441\u0441\u0438\u0438 \u043F\u0440\u043E\u0435\u043A\u0442\u0430, \u0432\u044B\u0431\u0440\u0430\u0442\u044C, \u043A\u043E\u043C\u0443 \u043F\u0438\u0441\u0430\u0442\u044C",
+  "/status \u2014 \u0447\u0442\u043E \u0441\u0435\u0439\u0447\u0430\u0441 \u043F\u0440\u043E\u0438\u0441\u0445\u043E\u0434\u0438\u0442",
+  "/stop \u2014 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0442\u0435\u043A\u0443\u0449\u0443\u044E \u0440\u0430\u0431\u043E\u0442\u0443",
+  "/cancel \u2014 \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u0432\u0432\u043E\u0434 \u043E\u0442\u0432\u0435\u0442\u0430 \u043D\u0430 \u0432\u043E\u043F\u0440\u043E\u0441 \u0430\u0433\u0435\u043D\u0442\u0430",
+  "/help \u2014 \u044D\u0442\u0430 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430"
+].join("\n");
+function projectButtons(list) {
+  return list.slice(0, 12).map((p, i) => [{ text: (state.project && sameDir(state.project.directory, p.directory) ? "\u25CF " : "") + p.name, callback_data: `p:${i}` }]);
+}
+var projectChoices = [];
+var sessionChoices = [];
+async function askProject(chatId, intro = "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:") {
+  projectChoices = await projects();
+  if (!projectChoices.length) return reply(chatId, "\u041D\u0435 \u0432\u0438\u0436\u0443 \u043D\u0438 \u043E\u0434\u043D\u043E\u0433\u043E \u043F\u0440\u043E\u0435\u043A\u0442\u0430 \u0432 OpenChamber. \u041E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442 \u0432 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u0438 \u0438 \u043F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 /project.");
+  return reply(chatId, intro, { reply_markup: { inline_keyboard: projectButtons(projectChoices) } });
+}
+async function currentTarget() {
+  if (state.target) {
+    const s = await sessionInfo(state.target);
+    if (s && !s.archived && (!state.project || inProject(s, state.project))) return s;
+  }
+  if (!state.project) return null;
+  return leadSession(state.project);
+}
+async function sendToAgent(chatId, sessionId, text) {
+  try {
+    await host.sessions.send(sessionId, text);
+    const s = await sessionInfo(sessionId);
+    await reply(chatId, `\u2192 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u043E: <i>${esc(roleTitle(s))}</i>`);
+  } catch (e) {
+    await reply(chatId, `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C: ${esc(e.message)}`);
+  }
+}
+async function startNew(chatId, text) {
+  if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:");
+  try {
+    const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
+    state.target = r.sessionId;
+    save();
+    await reply(chatId, `\u{1F195} \u041D\u0430\u0447\u0430\u043B \u043D\u043E\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u0432 <b>${esc(state.project.name)}</b>. \u041E\u0442\u0432\u0435\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F \u043F\u0440\u0438\u0448\u043B\u044E \u0441\u044E\u0434\u0430.`);
+  } catch (e) {
+    await reply(chatId, `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043D\u0430\u0447\u0430\u0442\u044C \u0437\u0430\u0434\u0430\u0447\u0443: ${esc(e.message)}`);
+  }
+}
+function roleTitle(s) {
+  if (!s) return "\u0441\u0435\u0441\u0441\u0438\u044F";
+  const role = s.agent ? ROLE[s.agent] || s.agent : "";
+  return role ? `${role} \xB7 ${s.title}` : s.title;
+}
+async function onCommand(chatId, cmd, arg) {
+  switch (cmd) {
+    case "start":
+    case "help":
+      if (!state.project) {
+        await reply(chatId, HELP);
+        return askProject(chatId);
+      }
+      return reply(chatId, `${HELP}
+
+\u0422\u0435\u043A\u0443\u0449\u0438\u0439 \u043F\u0440\u043E\u0435\u043A\u0442: <b>${esc(state.project.name)}</b>`);
+    case "project":
+    case "projects":
+      return askProject(chatId);
+    case "new":
+      if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:");
+      if (arg) return startNew(chatId, arg);
+      state.pending = { kind: "new" };
+      save();
+      return reply(chatId, `\u041D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443 \u0434\u043B\u044F \u043D\u043E\u0432\u043E\u0433\u043E \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F \u0432 <b>${esc(state.project.name)}</b>:`, {
+        reply_markup: { force_reply: true, input_field_placeholder: "\u0427\u0442\u043E \u043D\u0443\u0436\u043D\u043E \u0441\u0434\u0435\u043B\u0430\u0442\u044C?" }
+      });
+    case "sessions": {
+      if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:");
+      const all = (await recentSessions()).filter((s) => !s.parentId && inProject(s, state.project)).slice(0, 10);
+      sessionChoices = all;
+      if (!all.length) return reply(chatId, "\u0412 \u044D\u0442\u043E\u043C \u043F\u0440\u043E\u0435\u043A\u0442\u0435 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u0441\u0435\u0441\u0441\u0438\u0439. \u041D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443 \u2014 \u043D\u0430\u0447\u043D\u0443 \u043D\u043E\u0432\u0443\u044E.");
+      const cur = await currentTarget();
+      return reply(chatId, `\u0421\u0435\u0441\u0441\u0438\u0438 <b>${esc(state.project.name)}</b> \u2014 \u043A\u043E\u043C\u0443 \u043F\u0438\u0441\u0430\u0442\u044C:`, {
+        reply_markup: {
+          inline_keyboard: all.map((s, i) => [{ text: `${cur && cur.id === s.id ? "\u25CF " : ""}${roleTitle(s)}`.slice(0, 60), callback_data: `s:${i}` }])
+        }
+      });
+    }
+    case "status": {
+      if (!state.project) return reply(chatId, "\u041F\u0440\u043E\u0435\u043A\u0442 \u043D\u0435 \u0432\u044B\u0431\u0440\u0430\u043D. /project");
+      const t = await currentTarget();
+      if (!t) return reply(chatId, `\u041F\u0440\u043E\u0435\u043A\u0442 <b>${esc(state.project.name)}</b>. \u0421\u0435\u0441\u0441\u0438\u0439 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443.`);
+      let st = "";
+      try {
+        st = (await host.sessions.status(t.id)).status;
+      } catch {
+        st = "\u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E";
+      }
+      const ru = { idle: "\u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D", busy: "\u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442", waiting: "\u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430" }[st] || st;
+      return reply(chatId, `\u041F\u0440\u043E\u0435\u043A\u0442 <b>${esc(state.project.name)}</b>
+\u041F\u0438\u0448\u0443 \u0432: <i>${esc(roleTitle(t))}</i>
+\u0421\u0435\u0439\u0447\u0430\u0441: <b>${ru}</b>`);
+    }
+    case "stop": {
+      const t = await currentTarget();
+      if (!t) return reply(chatId, "\u041E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0442\u044C \u043D\u0435\u0447\u0435\u0433\u043E.");
+      try {
+        const r = await host.sessions.stop(t.id);
+        return reply(chatId, r.stopped ? "\u23F9 \u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u043B." : "\u0421\u0435\u0439\u0447\u0430\u0441 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0432\u044B\u043F\u043E\u043B\u043D\u044F\u043B\u043E\u0441\u044C.");
+      } catch (e) {
+        return reply(chatId, `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C: ${esc(e.message)}`);
+      }
+    }
+    case "cancel":
+      if (!state.pending) return reply(chatId, "\u041E\u0442\u043C\u0435\u043D\u044F\u0442\u044C \u043D\u0435\u0447\u0435\u0433\u043E.");
+      state.pending = null;
+      save();
+      return reply(chatId, "\u041E\u0442\u043C\u0435\u043D\u0435\u043D\u043E. \u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u044F \u0441\u043D\u043E\u0432\u0430 \u0443\u0445\u043E\u0434\u044F\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E.");
+    default:
+      return reply(chatId, "\u041D\u0435 \u0437\u043D\u0430\u044E \u0442\u0430\u043A\u043E\u0439 \u043A\u043E\u043C\u0430\u043D\u0434\u044B. /help");
+  }
+}
+async function onText(chatId, msg) {
+  const text = String(msg.text || "").trim();
+  if (!text) return;
+  if (text.startsWith("/")) {
+    const [c, ...rest] = text.slice(1).split(/\s+/);
+    return onCommand(chatId, c.split("@")[0].toLowerCase(), rest.join(" ").trim());
+  }
+  if (state.pending && state.pending.kind === "form") return formText(chatId, text);
+  if (state.pending && state.pending.kind === "new") {
+    state.pending = null;
+    save();
+    return startNew(chatId, text);
+  }
+  const replyTo = msg.reply_to_message && state.msgSession[msg.reply_to_message.message_id];
+  if (replyTo) return sendToAgent(chatId, replyTo, text);
+  if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442, \u043F\u043E\u0442\u043E\u043C \u043F\u0438\u0448\u0438\u0442\u0435 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E:");
+  const t = await currentTarget();
+  if (!t) return startNew(chatId, text);
+  return sendToAgent(chatId, t.id, text);
+}
+var asks = /* @__PURE__ */ new Map();
+var askId = () => import_node_crypto.default.randomBytes(4).toString("hex");
+async function onCallback(q) {
+  const chatId = q.message && q.message.chat.id;
+  const data = String(q.data || "");
+  const done = (text) => tg("answerCallbackQuery", { callback_query_id: q.id, text: text || void 0 }).catch(() => {
+  });
+  const clearButtons = (note) => tg("editMessageReplyMarkup", { chat_id: chatId, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).then(() => note ? reply(chatId, note) : null).catch(() => {
+  });
+  try {
+    const [kind, a, b] = data.split(":");
+    if (kind === "p") {
+      const p = projectChoices[Number(a)];
+      if (!p) return done("\u0421\u043F\u0438\u0441\u043E\u043A \u0443\u0441\u0442\u0430\u0440\u0435\u043B, \u043D\u0430\u0431\u0435\u0440\u0438\u0442\u0435 /project");
+      state.project = p;
+      state.target = null;
+      save();
+      await done(p.name);
+      await clearButtons();
+      const lead = await leadSession(p);
+      return reply(
+        chatId,
+        `\u041F\u0440\u043E\u0435\u043A\u0442: <b>${esc(p.name)}</b>
+` + (lead ? `\u041F\u0438\u0448\u0443 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E: <i>${esc(lead.title)}</i>
+\u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 \u2014 /new` : "\u0421\u0435\u0441\u0441\u0438\u0439 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443, \u043D\u0430\u0447\u043D\u0443 \u043D\u043E\u0432\u0443\u044E.")
+      );
+    }
+    if (kind === "s") {
+      const s = sessionChoices[Number(a)];
+      if (!s) return done("\u0421\u043F\u0438\u0441\u043E\u043A \u0443\u0441\u0442\u0430\u0440\u0435\u043B, \u043D\u0430\u0431\u0435\u0440\u0438\u0442\u0435 /sessions");
+      state.target = s.id;
+      save();
+      await done("\u0412\u044B\u0431\u0440\u0430\u043D\u043E");
+      await clearButtons();
+      return reply(chatId, `\u041F\u0438\u0448\u0443 \u0432: <i>${esc(roleTitle(s))}</i>`);
+    }
+    const ask = asks.get(a);
+    if (!ask) {
+      await done("\u0423\u0436\u0435 \u043D\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u043E");
+      return clearButtons();
+    }
+    if (kind === "perm") {
+      const decision = b === "y" ? "allow" : "deny";
+      await host.sessions.answerPermission(ask.sessionId, ask.requestId, { decision });
+      asks.delete(a);
+      await done(decision === "allow" ? "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u043E" : "\u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E");
+      return clearButtons(decision === "allow" ? "\u2705 \u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u043E" : "\u{1F6AB} \u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E");
+    }
+    if (kind === "retry") {
+      await host.sessions.retry(ask.sessionId);
+      asks.delete(a);
+      await done("\u041F\u043E\u0432\u0442\u043E\u0440\u044F\u044E");
+      return clearButtons("\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043B \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u0437\u0430\u043F\u0440\u043E\u0441");
+    }
+    if (kind === "opt") {
+      return formChoice(chatId, q, ask, a, b);
+    }
+    return done();
+  } catch (e) {
+    const gone = /404|not found|settled/i.test(String(e.message));
+    await done(gone ? "\u0423\u0436\u0435 \u043E\u0442\u0432\u0435\u0447\u0435\u043D\u043E \u0432 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u0438" : "\u041E\u0448\u0438\u0431\u043A\u0430");
+    if (gone) return clearButtons("\u042D\u0442\u043E\u0442 \u0437\u0430\u043F\u0440\u043E\u0441 \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442 \u0432 OpenChamber.");
+    return reply(chatId, `\u041E\u0448\u0438\u0431\u043A\u0430: ${esc(e.message)}`);
+  }
+}
+function fieldVisible(f, values) {
+  return !f.when || f.when.every((c) => c.op === "eq" ? values[c.key] === c.value : values[c.key] !== c.value);
+}
+async function askField(chatId) {
+  const p = state.pending;
+  if (!p || p.kind !== "form") return;
+  while (p.i < p.fields.length && (!fieldVisible(p.fields[p.i], p.values) || p.fields[p.i].type === "external")) p.i++;
+  if (p.i >= p.fields.length) return finishForm(chatId);
+  save();
+  const f = p.fields[p.i];
+  const head = `\u2753 <b>${esc(f.title)}</b>${f.description ? `
+${esc(f.description)}` : ""}`;
+  const id = askId();
+  asks.set(id, { sessionId: p.sessionId, formId: p.formId, field: f.key });
+  if (f.type === "boolean") {
+    return reply(chatId, head, { reply_markup: { inline_keyboard: [[{ text: "\u0414\u0430", callback_data: `opt:${id}:1` }, { text: "\u041D\u0435\u0442", callback_data: `opt:${id}:0` }]] } });
+  }
+  if (f.options && f.options.length) {
+    const rows = f.options.slice(0, 20).map((o, i) => [{ text: o.label.slice(0, 60), callback_data: `opt:${id}:${i}` }]);
+    if (f.type === "multiselect") rows.push([{ text: "\u2714 \u0413\u043E\u0442\u043E\u0432\u043E", callback_data: `opt:${id}:done` }]);
+    const hint = f.type === "multiselect" ? "\n<i>\u041C\u043E\u0436\u043D\u043E \u0432\u044B\u0431\u0440\u0430\u0442\u044C \u043D\u0435\u0441\u043A\u043E\u043B\u044C\u043A\u043E, \u0437\u0430\u0442\u0435\u043C \xAB\u0413\u043E\u0442\u043E\u0432\u043E\xBB.</i>" : f.custom ? "\n<i>\u0418\u043B\u0438 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0441\u0432\u043E\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442.</i>" : "";
+    asks.get(id).options = f.options;
+    return reply(chatId, head + hint, { reply_markup: { inline_keyboard: rows } });
+  }
+  return reply(chatId, head + "\n<i>\u041E\u0442\u0432\u0435\u0442\u044C\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435\u043C. /cancel \u2014 \u043D\u0435 \u043E\u0442\u0432\u0435\u0447\u0430\u0442\u044C.</i>", { reply_markup: { force_reply: true } });
+}
+async function formChoice(chatId, q, ask, id, b) {
+  const p = state.pending;
+  const done = (t) => tg("answerCallbackQuery", { callback_query_id: q.id, text: t }).catch(() => {
+  });
+  if (!p || p.kind !== "form" || p.formId !== ask.formId) {
+    await done("\u0423\u0436\u0435 \u043D\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u043E");
+    return;
+  }
+  const f = p.fields[p.i];
+  if (f.type === "boolean") {
+    p.values[f.key] = b === "1";
+  } else if (f.type === "multiselect") {
+    const cur = Array.isArray(p.values[f.key]) ? p.values[f.key] : [];
+    if (b !== "done") {
+      const v = ask.options[Number(b)].value;
+      p.values[f.key] = cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v];
+      save();
+      return done(`\u0412\u044B\u0431\u0440\u0430\u043D\u043E: ${p.values[f.key].length}`);
+    }
+  } else {
+    p.values[f.key] = ask.options[Number(b)].value;
+  }
+  asks.delete(id);
+  await done("\u041F\u0440\u0438\u043D\u044F\u0442\u043E");
+  await tg("editMessageReplyMarkup", { chat_id: chatId, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {
+  });
+  p.i++;
+  return askField(chatId);
+}
+async function formText(chatId, text) {
+  const p = state.pending;
+  const f = p.fields[p.i];
+  if (!f) return finishForm(chatId);
+  let v = text;
+  if (f.type === "number" || f.type === "integer") {
+    v = Number(text.replace(",", "."));
+    if (!Number.isFinite(v) || f.type === "integer" && !Number.isInteger(v)) return reply(chatId, "\u041D\u0443\u0436\u043D\u043E \u0447\u0438\u0441\u043B\u043E. \u041F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u0435\u0449\u0451 \u0440\u0430\u0437:");
+  } else if (f.type === "boolean") {
+    v = /^(да|yes|y|1|true|ок|ok)$/i.test(text);
+  } else if (f.type === "multiselect") {
+    v = text.split(/[,;\n]/).map((x) => x.trim()).filter(Boolean);
+  }
+  p.values[f.key] = v;
+  p.i++;
+  return askField(chatId);
+}
+async function finishForm(chatId) {
+  const p = state.pending;
+  state.pending = null;
+  save();
+  try {
+    await host.sessions.answerForm(p.sessionId, p.formId, p.values);
+    return reply(chatId, "\u2705 \u041E\u0442\u0432\u0435\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D \u0430\u0433\u0435\u043D\u0442\u0443.");
+  } catch (e) {
+    return reply(chatId, /404|not found/i.test(e.message) ? "\u0412\u043E\u043F\u0440\u043E\u0441 \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442 \u0432 OpenChamber." : `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u0432\u0435\u0442\u0438\u0442\u044C: ${esc(e.message)}`);
+  }
+}
+async function onSessionEvent(req) {
+  if (!state.ownerId || !state.botToken) return;
+  const ev = req.event;
+  const c = req.content || {};
+  const s = await sessionInfo(ev.session.id) || { id: ev.session.id, title: c.sessionTitle || "\u0421\u0435\u0441\u0441\u0438\u044F", agent: null, parentId: ev.session.parentId };
+  if (c.sessionTitle) s.title = c.sessionTitle;
+  const proj = ev.project && ev.project.directory ? baseName(ev.project.directory) : "";
+  const where = `${proj ? `\u{1F4C1} ${esc(proj)} \xB7 ` : ""}<i>${esc(roleTitle(s))}</i>`;
+  const isHelper = !!ev.session.parentId;
+  switch (ev.type) {
+    case "turn-finished": {
+      if (isHelper) return;
+      const body = (c.reply || "").trim() || "(\u0431\u0435\u0437 \u0442\u0435\u043A\u0441\u0442\u0430)";
+      await sendOwner({ html: `\u2705 ${where}`, body: c.replyTruncated ? body + "\n\u2026" : body, sessionId: ev.session.id });
+      return;
+    }
+    case "turn-failed": {
+      const id = askId();
+      asks.set(id, { sessionId: ev.session.id });
+      await sendOwner({
+        html: `\u274C ${where}
+<b>\u041E\u0448\u0438\u0431\u043A\u0430</b>`,
+        body: c.error ? `${c.error.message || c.error.type}` : "",
+        buttons: [[{ text: "\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C", callback_data: `retry:${id}` }]],
+        sessionId: ev.session.id
+      });
+      return;
+    }
+    case "permission-asked": {
+      const id = askId();
+      asks.set(id, { sessionId: ev.session.id, requestId: ev.permission && ev.permission.requestId });
+      const detail = [c.action && `\u0414\u0435\u0439\u0441\u0442\u0432\u0438\u0435: ${c.action}`, c.resources && c.resources.length && `\u0427\u0442\u043E: ${c.resources.slice(0, 6).join(", ")}`, c.message].filter(Boolean).join("\n");
+      await sendOwner({
+        html: `\u{1F510} ${where}
+<b>\u041F\u0440\u043E\u0441\u0438\u0442 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435</b>`,
+        body: detail,
+        buttons: [[{ text: "\u2705 \u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C", callback_data: `perm:${id}:y` }, { text: "\u{1F6AB} \u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C", callback_data: `perm:${id}:n` }]],
+        sessionId: ev.session.id
+      });
+      return;
+    }
+    case "question-asked": {
+      const ask = c.ask;
+      if (ask && ask.kind === "form") {
+        await sendOwner({ html: `\u2753 ${where}
+<b>${esc(ask.title || "\u0410\u0433\u0435\u043D\u0442 \u0437\u0430\u0434\u0430\u0451\u0442 \u0432\u043E\u043F\u0440\u043E\u0441")}</b>`, body: "", sessionId: ev.session.id });
+        state.pending = { kind: "form", sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], i: 0, values: {} };
+        save();
+        return askField(state.ownerId);
+      }
+      await sendOwner({
+        html: `\u2753 ${where}
+<b>${esc(ask && ask.title || "\u0410\u0433\u0435\u043D\u0442 \u0436\u0434\u0451\u0442 \u043E\u0442\u0432\u0435\u0442\u0430")}</b>`,
+        body: "\u041E\u0442\u0432\u0435\u0442\u044C\u0442\u0435 \u043D\u0430 \u044D\u0442\u043E \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 (\u0441\u0432\u0430\u0439\u043F \u2192 \xAB\u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB) \u2014 \u0442\u0435\u043A\u0441\u0442 \u0443\u0439\u0434\u0451\u0442 \u0430\u0433\u0435\u043D\u0442\u0443.",
+        sessionId: ev.session.id
+      });
+      return;
+    }
+    default:
+      return;
+  }
+}
+var offset = 0;
+var pollGen = 0;
+async function pollLoop(gen) {
+  status.polling = true;
+  while (gen === pollGen && state.botToken) {
+    try {
+      const updates = await tg("getUpdates", { offset, timeout: 50, allowed_updates: ["message", "callback_query"] }, { timeoutMs: 6e4 });
+      status.lastError = "";
+      for (const u of updates) {
+        offset = u.update_id + 1;
+        try {
+          await handleUpdate(u);
+        } catch (e) {
+          log("\u043E\u0431\u0440\u0430\u0431\u043E\u0442\u043A\u0430", e);
+        }
+      }
+    } catch (e) {
+      status.lastError = String(e.message || e);
+      if (e.code === 401 || e.code === 404) {
+        status.bot = null;
+        await host.needsConfiguration("Telegram \u043D\u0435 \u043F\u0440\u0438\u043D\u044F\u043B \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430. \u041E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u043F\u0430\u043D\u0435\u043B\u044C Telegram \u0438 \u0432\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043D\u043E\u0432\u044B\u0439.").catch(() => {
+        });
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 5e3));
+    }
+  }
+  status.polling = false;
+}
+async function handleUpdate(u) {
+  const msg = u.message;
+  const q = u.callback_query;
+  const chatId = msg ? msg.chat.id : q && q.message ? q.message.chat.id : null;
+  const fromId = msg ? msg.from && msg.from.id : q && q.from && q.from.id;
+  if (!chatId) return;
+  if (!state.ownerId) {
+    const text = msg && String(msg.text || "");
+    const m = text && text.match(/^\/start(?:@\w+)?\s+(\d{6})$/);
+    if (m && m[1] === state.pairCode) {
+      state.ownerId = chatId;
+      state.ownerName = msg.from && (msg.from.username ? "@" + msg.from.username : msg.from.first_name) || String(chatId);
+      state.pairCode = newCode();
+      save();
+      await host.needsConfiguration(null).catch(() => {
+      });
+      await host.emit("status", publicStatus()).catch(() => {
+      });
+      await reply(chatId, "\u{1F517} \u0413\u043E\u0442\u043E\u0432\u043E, \u0431\u043E\u0442 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D \u043A \u0432\u0430\u043C. \u0411\u043E\u043B\u044C\u0448\u0435 \u043D\u0438\u043A\u0442\u043E \u0438\u043C \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F \u043D\u0435 \u0441\u043C\u043E\u0436\u0435\u0442.\n\n" + HELP);
+      return askProject(chatId);
+    }
+    if (msg) await reply(chatId, "\u0427\u0442\u043E\u0431\u044B \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u0442\u044C \u0431\u043E\u0442\u0430, \u043E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 <code>/start \u041A\u041E\u0414</code> \u2014 \u043A\u043E\u0434 \u043F\u043E\u043A\u0430\u0437\u0430\u043D \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 Telegram \u0432 OpenChamber.");
+    return;
+  }
+  if (chatId !== state.ownerId || fromId && fromId !== state.ownerId && msg && msg.chat.type === "private") {
+    if (msg) await reply(chatId, "\u042D\u0442\u043E \u043B\u0438\u0447\u043D\u044B\u0439 \u0431\u043E\u0442, \u043E\u043D \u043E\u0442\u0432\u0435\u0447\u0430\u0435\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u0441\u0432\u043E\u0435\u043C\u0443 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0443.").catch(() => {
+    });
+    return;
+  }
+  if (q) return onCallback(q);
+  if (msg && msg.text) return onText(chatId, msg);
+  if (msg) return reply(chatId, "\u041F\u043E\u043A\u0430 \u043F\u043E\u043D\u0438\u043C\u0430\u044E \u0442\u043E\u043B\u044C\u043A\u043E \u0442\u0435\u043A\u0441\u0442.");
+}
+async function connectBot() {
+  pollGen++;
+  status.bot = null;
+  status.lastError = "";
+  if (!state.botToken) {
+    await host.needsConfiguration("\u041E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u043F\u0430\u043D\u0435\u043B\u044C Telegram \u0438 \u0432\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 \u043E\u0442 @BotFather.").catch(() => {
+    });
+    return;
+  }
+  try {
+    const me = await tg("getMe");
+    status.bot = { username: me.username, name: me.first_name };
+    await tg("deleteWebhook", {}).catch(() => {
+    });
+    await tg("setMyCommands", {
+      commands: [
+        { command: "project", description: "\u0412\u044B\u0431\u0440\u0430\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442" },
+        { command: "new", description: "\u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E" },
+        { command: "sessions", description: "\u041A\u043E\u043C\u0443 \u043F\u0438\u0441\u0430\u0442\u044C" },
+        { command: "status", description: "\u0427\u0442\u043E \u0441\u0435\u0439\u0447\u0430\u0441 \u043F\u0440\u043E\u0438\u0441\u0445\u043E\u0434\u0438\u0442" },
+        { command: "stop", description: "\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0440\u0430\u0431\u043E\u0442\u0443" },
+        { command: "cancel", description: "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u043E\u0442\u0432\u0435\u0442 \u043D\u0430 \u0432\u043E\u043F\u0440\u043E\u0441" },
+        { command: "help", description: "\u041F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430" }
+      ]
+    }).catch(() => {
+    });
+    await host.needsConfiguration(state.ownerId ? null : `\u041E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 \u0431\u043E\u0442\u0443 @${me.username}: /start ${state.pairCode}`).catch(() => {
+    });
+    void pollLoop(pollGen);
+  } catch (e) {
+    status.lastError = String(e.message || e);
+    await host.needsConfiguration("\u041D\u0435 \u0443\u0434\u0430\u0451\u0442\u0441\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043A Telegram: " + status.lastError.slice(0, 120)).catch(() => {
+    });
+  }
+}
+function publicStatus() {
+  return {
+    configured: !!state.botToken,
+    bot: status.bot,
+    owner: state.ownerId ? state.ownerName || String(state.ownerId) : null,
+    pairCode: state.ownerId ? null : state.pairCode,
+    project: state.project ? state.project.name : null,
+    error: status.lastError || null,
+    polling: status.polling,
+    opencode: !!OC
+  };
+}
+var readBody = (req) => new Promise((resolve) => {
+  let b = "";
+  req.on("data", (c) => {
+    b += c;
+    if (b.length > 2e6) req.destroy();
+  });
+  req.on("end", () => resolve(b));
+});
+var server = import_node_http.default.createServer(async (req, res) => {
+  const send = (code, obj) => {
+    res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify(obj));
+  };
+  if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: "unauthorized" });
+  const url = new URL(req.url, "http://127.0.0.1");
+  try {
+    if (url.pathname === "/health") return send(200, { ok: true });
+    if (url.pathname === "/session-events" && req.method === "POST") {
+      const ev = readSessionEventRequest(await readBody(req));
+      if (!ev) return send(400, { ok: false, error: "bad event" });
+      send(200, { ok: true });
+      onSessionEvent(ev).catch((e) => log("\u0441\u043E\u0431\u044B\u0442\u0438\u0435", e));
+      return;
+    }
+    if (url.pathname === "/status") return send(200, publicStatus());
+    if (url.pathname === "/token" && req.method === "POST") {
+      const { token } = JSON.parse(await readBody(req) || "{}");
+      const t = String(token || "").trim();
+      if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(t)) return send(400, { error: "\u042D\u0442\u043E \u043D\u0435 \u043F\u043E\u0445\u043E\u0436\u0435 \u043D\u0430 \u0442\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430. \u041E\u043D \u0432\u044B\u0433\u043B\u044F\u0434\u0438\u0442 \u043A\u0430\u043A 123456789:AAE\u2026" });
+      state.botToken = t;
+      save();
+      await connectBot();
+      return send(200, publicStatus());
+    }
+    if (url.pathname === "/unlink" && req.method === "POST") {
+      state.ownerId = null;
+      state.ownerName = null;
+      state.pairCode = newCode();
+      state.pending = null;
+      save();
+      if (status.bot) await host.needsConfiguration(`\u041E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 \u0431\u043E\u0442\u0443 @${status.bot.username}: /start ${state.pairCode}`).catch(() => {
+      });
+      return send(200, publicStatus());
+    }
+    return send(404, { error: "not-found" });
+  } catch (e) {
+    return send(500, { error: String(e.message || e) });
+  }
+});
+server.listen(PORT, "127.0.0.1", () => {
+  void connectBot();
+});
