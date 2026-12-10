@@ -558,11 +558,89 @@ async function currentTarget() {
   if (!state.project) return null;
   return leadSession(state.project);
 }
+var watches = /* @__PURE__ */ new Map();
+var WATCH_MS = 6 * 60 * 60 * 1e3;
+var hashText = (s) => import_node_crypto.default.createHash("sha1").update(String(s).trim()).digest("hex").slice(0, 16);
+function wasDelivered(sid, text) {
+  return (state.delivered && state.delivered[sid] || []).includes(hashText(text));
+}
+function markDelivered(sid, text) {
+  state.delivered = state.delivered || {};
+  const list = state.delivered[sid] = (state.delivered[sid] || []).concat(hashText(text)).slice(-30);
+  const sids = Object.keys(state.delivered);
+  if (sids.length > 200) for (const k of sids.slice(0, sids.length - 200)) delete state.delivered[k];
+  save();
+  return list;
+}
+function watch(sid, since = Date.now()) {
+  const w = watches.get(sid);
+  watches.set(sid, { since: w ? Math.min(w.since, since) : since, until: Date.now() + WATCH_MS });
+}
+async function lastReplyText(sid) {
+  let raw;
+  try {
+    raw = await ocGet(`/api/session/${encodeURIComponent(sid)}/message?limit=8&order=desc`);
+  } catch {
+    raw = await ocGet(`/api/session/${encodeURIComponent(sid)}/message`);
+  }
+  const list = listOf(raw);
+  const msgs = list.map((m) => {
+    if (m && m.info) {
+      if (m.info.role !== "assistant") return { user: true, at: m.info.time && m.info.time.created || 0 };
+      const text3 = (m.parts || []).filter((x) => x.type === "text" && !x.synthetic).map((x) => x.text || "").join("\n").trim();
+      return { text: text3, at: m.info.time && m.info.time.created || 0, done: !!(m.info.time && m.info.time.completed) };
+    }
+    if (!m || !m.type) return null;
+    if (m.type === "user") return { user: true, at: m.time && m.time.created || 0 };
+    if (m.type !== "assistant") return null;
+    const text2 = (m.content || []).filter((x) => x.type === "text").map((x) => x.text || "").join("\n").trim();
+    return { text: text2, at: m.time && m.time.created || 0, done: !!(m.time && m.time.completed) };
+  }).filter(Boolean).sort((a, b) => a.at - b.at);
+  let i = msgs.length - 1;
+  while (i >= 0 && !msgs[i].user) i--;
+  const turn = msgs.slice(i + 1).filter((x) => !x.user);
+  if (!turn.length || !turn[turn.length - 1].done) return null;
+  const text = turn.map((x) => x.text).filter(Boolean).join("\n\n").trim();
+  return text ? { text, at: turn[turn.length - 1].at } : null;
+}
+var lastActiveScan = 0;
+async function watchTick() {
+  if (!state.ownerId || !state.botToken || !OC) return;
+  if (Date.now() - lastActiveScan > 15e3) {
+    lastActiveScan = Date.now();
+    try {
+      for (const s of listOf(await ocGet("/api/session/active")).map(normSession).filter(Boolean)) {
+        sessionCache.set(s.id, s);
+        if (!s.parentId) watch(s.id, Date.now() - 6e4);
+      }
+    } catch {
+    }
+  }
+  for (const [sid, w] of watches) {
+    if (Date.now() > w.until) {
+      watches.delete(sid);
+      continue;
+    }
+    try {
+      const st = (await host.sessions.status(sid)).status;
+      if (st === "busy") continue;
+      const r = await lastReplyText(sid);
+      if (!r || r.at < w.since - 5e3 || wasDelivered(sid, r.text)) continue;
+      markDelivered(sid, r.text);
+      const s = await sessionInfo(sid) || { id: sid, title: "\u0421\u0435\u0441\u0441\u0438\u044F", agent: null };
+      await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid });
+    } catch (e) {
+      if (/404|not found/i.test(String(e.message))) watches.delete(sid);
+    }
+  }
+}
+setInterval(() => void watchTick().catch((e) => log("\u043D\u0430\u0431\u043B\u044E\u0434\u0435\u043D\u0438\u0435", e)), 4e3);
 async function sendToAgent(chatId, sessionId, text) {
   try {
+    watch(sessionId);
     await host.sessions.send(sessionId, text);
     const s = await sessionInfo(sessionId);
-    await reply(chatId, `\u2192 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u043E: <i>${esc(roleTitle(s))}</i>`);
+    await reply(chatId, `\u{1F4E8} <i>${esc(roleTitle(s))}</i> \u2014 \u043F\u043E\u043B\u0443\u0447\u0438\u043B, \u043E\u0442\u0432\u0435\u0442 \u043F\u0440\u0438\u0448\u043B\u044E \u0441\u044E\u0434\u0430`);
   } catch (e) {
     await reply(chatId, `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C: ${esc(e.message)}`);
   }
@@ -572,6 +650,7 @@ async function startNew(chatId, text) {
   try {
     const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
     state.target = r.sessionId;
+    watch(r.sessionId);
     save();
     await reply(chatId, `\u{1F195} \u041D\u0430\u0447\u0430\u043B \u043D\u043E\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u0432 <b>${esc(state.project.name)}</b>. \u041E\u0442\u0432\u0435\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F \u043F\u0440\u0438\u0448\u043B\u044E \u0441\u044E\u0434\u0430.`);
   } catch (e) {
@@ -582,6 +661,12 @@ function projectName(dir) {
   if (!dir) return "";
   const p = (state.ocProjects || []).find((x) => underDir(dir, x.directory));
   return p ? p.name : baseName(dir);
+}
+function whereHtml(s, proj) {
+  const icon = s.agent && ROLE_ICON[s.agent] || "\u{1F916}";
+  const role = s.agent ? ROLE[s.agent] || s.agent : "\u0410\u0433\u0435\u043D\u0442";
+  return `${icon} <b>${esc(role)}</b> \xB7 ${esc(s.title)}${proj ? `
+<i>\u{1F4C1} ${esc(proj)}</i>` : ""}`;
 }
 var ROLE_ICON = { lead: "\u{1F9D1}\u200D\u{1F4BC}", developer: "\u{1F468}\u200D\u{1F4BB}", reviewer: "\u{1F50D}", integrator: "\u{1F9E9}", tester: "\u{1F9EA}", explore: "\u{1F5FA}", general: "\u{1F916}" };
 function roleTitle(s) {
@@ -634,7 +719,14 @@ async function onCommand(chatId, cmd, arg) {
       } catch {
         st = "\u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E";
       }
-      const ru = { idle: "\u2615 \u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D", busy: "\u2699\uFE0F \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442", waiting: "\u2753 \u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430" }[st] || st;
+      let ru = { idle: "\u2615 \u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D", busy: "\u2699\uFE0F \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442", waiting: "\u2753 \u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430" }[st] || st;
+      if (st === "idle") {
+        try {
+          const kids = listOf(await ocGet("/api/session/active")).map(normSession).filter((x) => x && x.parentId === t.id);
+          if (kids.length) ru = `\u23F3 \u0436\u0434\u0451\u0442 \u043F\u043E\u043C\u043E\u0449\u043D\u0438\u043A\u043E\u0432: ${[...new Set(kids.map((k) => ROLE[k.agent] || k.agent || "\u043F\u043E\u043C\u043E\u0449\u043D\u0438\u043A"))].join(", ")}`;
+        } catch {
+        }
+      }
       return reply(chatId, `\u{1F4C1} <b>${esc(state.project.name)}</b>
 ${t.agent && ROLE_ICON[t.agent] || "\u{1F4AC}"} ${esc(roleTitle(t))}
 
@@ -838,15 +930,14 @@ async function onSessionEvent(req) {
   const s = await sessionInfo(ev.session.id) || { id: ev.session.id, title: c.sessionTitle || "\u0421\u0435\u0441\u0441\u0438\u044F", agent: null, parentId: ev.session.parentId };
   if (c.sessionTitle) s.title = c.sessionTitle;
   const proj = projectName(ev.project && ev.project.directory);
-  const icon = s.agent && ROLE_ICON[s.agent] || "\u{1F916}";
-  const role = s.agent ? ROLE[s.agent] || s.agent : "\u0410\u0433\u0435\u043D\u0442";
-  const where = `${icon} <b>${esc(role)}</b> \xB7 ${esc(s.title)}${proj ? `
-<i>\u{1F4C1} ${esc(proj)}</i>` : ""}`;
+  const where = whereHtml(s, proj);
   const isHelper = !!ev.session.parentId;
   switch (ev.type) {
     case "turn-finished": {
       if (isHelper) return;
       const body = (c.reply || "").trim() || "(\u0431\u0435\u0437 \u0442\u0435\u043A\u0441\u0442\u0430)";
+      if (wasDelivered(ev.session.id, body)) return;
+      markDelivered(ev.session.id, body);
       await sendOwner({ html: where, body: c.replyTruncated ? body + "\n\u2026" : body, markdown: true, sessionId: ev.session.id });
       return;
     }

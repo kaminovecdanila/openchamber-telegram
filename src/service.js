@@ -341,11 +341,107 @@ async function currentTarget() {
   return leadSession(state.project);
 }
 
+// ───────────── ответы руководителя, которые не приходят событием ─────────────
+// OpenChamber шлёт «turn-finished» только когда вся работа закончена. Если руководитель ответил,
+// а помощник ещё работает, события нет — поэтому за сессиями, куда вы писали (и за идущими),
+// следим сами: как только руководитель свободен, присылаем его последний ответ, если он новый.
+
+const watches = new Map(); // sessionId -> { since, until }
+const WATCH_MS = 6 * 60 * 60 * 1000;
+const hashText = (s) => crypto.createHash('sha1').update(String(s).trim()).digest('hex').slice(0, 16);
+
+function wasDelivered(sid, text) {
+  return ((state.delivered && state.delivered[sid]) || []).includes(hashText(text));
+}
+function markDelivered(sid, text) {
+  state.delivered = state.delivered || {};
+  const list = (state.delivered[sid] = (state.delivered[sid] || []).concat(hashText(text)).slice(-30));
+  const sids = Object.keys(state.delivered);
+  if (sids.length > 200) for (const k of sids.slice(0, sids.length - 200)) delete state.delivered[k];
+  save();
+  return list;
+}
+
+function watch(sid, since = Date.now()) {
+  const w = watches.get(sid);
+  watches.set(sid, { since: w ? Math.min(w.since, since) : since, until: Date.now() + WATCH_MS });
+}
+
+/** Последний законченный ответ агента в сессии: { text, at } или null. */
+async function lastReplyText(sid) {
+  let raw;
+  try {
+    raw = await ocGet(`/api/session/${encodeURIComponent(sid)}/message?limit=8&order=desc`);
+  } catch {
+    raw = await ocGet(`/api/session/${encodeURIComponent(sid)}/message`);
+  }
+  const list = listOf(raw);
+  const msgs = list
+    .map((m) => {
+      if (m && m.info) {
+        // старый формат { info, parts }
+        if (m.info.role !== 'assistant') return { user: true, at: (m.info.time && m.info.time.created) || 0 };
+        const text = (m.parts || []).filter((x) => x.type === 'text' && !x.synthetic).map((x) => x.text || '').join('\n').trim();
+        return { text, at: (m.info.time && m.info.time.created) || 0, done: !!(m.info.time && m.info.time.completed) };
+      }
+      if (!m || !m.type) return null;
+      if (m.type === 'user') return { user: true, at: (m.time && m.time.created) || 0 };
+      if (m.type !== 'assistant') return null;
+      const text = (m.content || []).filter((x) => x.type === 'text').map((x) => x.text || '').join('\n').trim();
+      return { text, at: (m.time && m.time.created) || 0, done: !!(m.time && m.time.completed) };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.at - b.at);
+  // ответ за текущий ход: все тексты агента после последнего сообщения пользователя
+  let i = msgs.length - 1;
+  while (i >= 0 && !msgs[i].user) i--;
+  const turn = msgs.slice(i + 1).filter((x) => !x.user);
+  if (!turn.length || !turn[turn.length - 1].done) return null;
+  const text = turn.map((x) => x.text).filter(Boolean).join('\n\n').trim();
+  return text ? { text, at: turn[turn.length - 1].at } : null;
+}
+
+let lastActiveScan = 0;
+async function watchTick() {
+  if (!state.ownerId || !state.botToken || !OC) return;
+  // идущие корневые сессии тоже под наблюдением (если писали из OpenChamber, а не из Telegram)
+  if (Date.now() - lastActiveScan > 15000) {
+    lastActiveScan = Date.now();
+    try {
+      for (const s of listOf(await ocGet('/api/session/active')).map(normSession).filter(Boolean)) {
+        sessionCache.set(s.id, s);
+        if (!s.parentId) watch(s.id, Date.now() - 60000);
+      }
+    } catch {
+      /* старый OpenCode без /active */
+    }
+  }
+  for (const [sid, w] of watches) {
+    if (Date.now() > w.until) {
+      watches.delete(sid);
+      continue;
+    }
+    try {
+      const st = (await host.sessions.status(sid)).status;
+      if (st === 'busy') continue; // ещё отвечает
+      const r = await lastReplyText(sid);
+      if (!r || r.at < w.since - 5000 || wasDelivered(sid, r.text)) continue;
+      markDelivered(sid, r.text);
+      const s = (await sessionInfo(sid)) || { id: sid, title: 'Сессия', agent: null };
+      await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid });
+    } catch (e) {
+      if (/404|not found/i.test(String(e.message))) watches.delete(sid);
+    }
+  }
+}
+setInterval(() => void watchTick().catch((e) => log('наблюдение', e)), 4000);
+
 async function sendToAgent(chatId, sessionId, text) {
   try {
+    watch(sessionId);
     await host.sessions.send(sessionId, text);
     const s = await sessionInfo(sessionId);
-    await reply(chatId, `→ отправлено: <i>${esc(roleTitle(s))}</i>`);
+    await reply(chatId, `📨 <i>${esc(roleTitle(s))}</i> — получил, ответ пришлю сюда`);
   } catch (e) {
     await reply(chatId, `Не удалось отправить: ${esc(e.message)}`);
   }
@@ -356,6 +452,7 @@ async function startNew(chatId, text) {
   try {
     const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
     state.target = r.sessionId;
+    watch(r.sessionId);
     save();
     await reply(chatId, `🆕 Начал новую задачу в <b>${esc(state.project.name)}</b>. Ответ руководителя пришлю сюда.`);
   } catch (e) {
@@ -367,6 +464,12 @@ function projectName(dir) {
   if (!dir) return '';
   const p = (state.ocProjects || []).find((x) => underDir(dir, x.directory));
   return p ? p.name : baseName(dir);
+}
+
+function whereHtml(s, proj) {
+  const icon = (s.agent && ROLE_ICON[s.agent]) || '🤖';
+  const role = s.agent ? ROLE[s.agent] || s.agent : 'Агент';
+  return `${icon} <b>${esc(role)}</b> · ${esc(s.title)}${proj ? `\n<i>📁 ${esc(proj)}</i>` : ''}`;
 }
 
 const ROLE_ICON = { lead: '🧑‍💼', developer: '👨‍💻', reviewer: '🔍', integrator: '🧩', tester: '🧪', explore: '🗺', general: '🤖' };
@@ -420,7 +523,15 @@ async function onCommand(chatId, cmd, arg) {
       } catch {
         st = 'неизвестно';
       }
-      const ru = { idle: '☕ свободен', busy: '⚙️ работает', waiting: '❓ ждёт вашего ответа' }[st] || st;
+      let ru = { idle: '☕ свободен', busy: '⚙️ работает', waiting: '❓ ждёт вашего ответа' }[st] || st;
+      if (st === 'idle') {
+        try {
+          const kids = listOf(await ocGet('/api/session/active')).map(normSession).filter((x) => x && x.parentId === t.id);
+          if (kids.length) ru = `⏳ ждёт помощников: ${[...new Set(kids.map((k) => ROLE[k.agent] || k.agent || 'помощник'))].join(', ')}`;
+        } catch {
+          /* нет данных */
+        }
+      }
       return reply(chatId, `📁 <b>${esc(state.project.name)}</b>\n${(t.agent && ROLE_ICON[t.agent]) || '💬'} ${esc(roleTitle(t))}\n\n${ru}`, { reply_markup: MENU });
     }
     case 'stop': {
@@ -637,15 +748,15 @@ async function onSessionEvent(req) {
   const s = (await sessionInfo(ev.session.id)) || { id: ev.session.id, title: c.sessionTitle || 'Сессия', agent: null, parentId: ev.session.parentId };
   if (c.sessionTitle) s.title = c.sessionTitle;
   const proj = projectName(ev.project && ev.project.directory);
-  const icon = (s.agent && ROLE_ICON[s.agent]) || '🤖';
-  const role = s.agent ? ROLE[s.agent] || s.agent : 'Агент';
-  const where = `${icon} <b>${esc(role)}</b> · ${esc(s.title)}${proj ? `\n<i>📁 ${esc(proj)}</i>` : ''}`;
+  const where = whereHtml(s, proj);
   const isHelper = !!ev.session.parentId;
 
   switch (ev.type) {
     case 'turn-finished': {
       if (isHelper) return; // ответы помощников не присылаем — их итог пришлёт руководитель
       const body = (c.reply || '').trim() || '(без текста)';
+      if (wasDelivered(ev.session.id, body)) return; // уже прислали, пока помощники работали
+      markDelivered(ev.session.id, body);
       await sendOwner({ html: where, body: c.replyTruncated ? body + '\n…' : body, markdown: true, sessionId: ev.session.id });
       return;
     }
