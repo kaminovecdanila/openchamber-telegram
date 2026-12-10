@@ -192,6 +192,16 @@ const listOf = (j) => (Array.isArray(j) ? j : (j && (j.data || j.items)) || []);
 
 const sessionCache = new Map(); // id -> { title, agent, parentId, projectId, directory, updated }
 
+/** Время в мс: OpenCode пишет и миллисекунды, и секунды, и строки ISO. */
+function toMs(v) {
+  if (typeof v === 'string') {
+    const n = Number(v);
+    v = Number.isFinite(n) ? n : Date.parse(v);
+  }
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 0;
+  return v < 1e11 ? v * 1000 : v;
+}
+
 function normSession(s) {
   if (!s || !s.id) return null;
   const directory = s.directory || (s.location && (s.location.directory || s.location.path)) || null;
@@ -202,7 +212,7 @@ function normSession(s) {
     parentId: s.parentID || s.parentId || null,
     projectId: s.projectID || s.projectId || null,
     directory,
-    updated: (s.time && (s.time.updated || s.time.created)) || 0,
+    updated: toMs(s.time && (s.time.updated || s.time.created)),
     archived: !!(s.time && s.time.archived),
   };
 }
@@ -288,48 +298,85 @@ async function leadSession(p) {
   return roots.find((s) => s.agent === 'lead') || roots[0] || null;
 }
 
-// ───────────────────────── команды и сообщения от владельца ─────────────────────────
+// ───────────────────────── меню бота ─────────────────────────
+//
+// Всё управление — через одно «живое» сообщение-меню с кнопками, которое меняется на месте.
+// Обычный текст всегда уходит туда, что указано в строке «Пишу» главного меню.
 
-const MENU = {
-  keyboard: [
-    [{ text: '📁 Проект' }, { text: '🆕 Новая задача' }],
-    [{ text: '📋 Сессии' }, { text: '📊 Статус' }, { text: '⏹ Стоп' }],
-  ],
+const KEYBOARD = {
+  keyboard: [[{ text: '🏠 Меню' }, { text: '📋 Задачи' }, { text: '🆕 Новая задача' }]],
   resize_keyboard: true,
   is_persistent: true,
   input_field_placeholder: 'Сообщение руководителю…',
 };
-const MENU_CMD = { '📁 Проект': 'project', '🆕 Новая задача': 'new', '📋 Сессии': 'sessions', '📊 Статус': 'status', '⏹ Стоп': 'stop' };
+const KEY_CMD = { '🏠 Меню': 'menu', '📋 Задачи': 'tasks', '🆕 Новая задача': 'new' };
 
 const HELP = [
-  '<b>Как работать</b>',
-  '1. /project — выбрать проект.',
-  '2. Пишите обычным текстом — сообщение уйдёт руководителю этого проекта.',
+  '<b>Как пользоваться</b>',
   '',
-  'Ответ на конкретное сообщение бота (свайп → «Ответить») уходит в ту сессию, откуда оно пришло.',
+  '🏠 <b>Меню</b> — всё управление здесь: проект, кому пишу, задачи, остановка.',
+  '💬 <b>Писать</b> — просто отправьте текст. Он уйдёт тому, кто указан в строке «Пишу».',
+  '🆕 <b>Новая задача</b> — новый руководитель в текущем проекте.',
+  '📋 <b>Задачи</b> — все задачи проекта; откройте любую, чтобы посмотреть её или писать туда.',
   '',
-  '/new — новая задача (новая сессия руководителя) в текущем проекте',
-  '/sessions — последние сессии проекта, выбрать, кому писать',
-  '/status — что сейчас происходит',
-  '/stop — остановить текущую работу',
-  '/cancel — отменить ввод ответа на вопрос агента',
-  '/help — эта подсказка',
+  'Ответы руководителя, вопросы и запросы разрешений приходят сами.',
+  'Под каждым ответом есть кнопка «💬 Ответить» — следующий текст уйдёт в эту задачу.',
 ].join('\n');
 
-function projectButtons(list) {
-  const btn = list.slice(0, 12).map((p, i) => ({ text: `${state.project && sameDir(state.project.directory, p.directory) ? '✅' : '📁'} ${p.name}`, callback_data: `p:${i}` }));
-  const rows = [];
-  for (let i = 0; i < btn.length; i += 2) rows.push(btn.slice(i, i + 2));
-  return rows;
-}
-let projectChoices = [];
-let sessionChoices = [];
+const STATUS_RU = { busy: '⚙️ работает', idle: '☕ свободен', waiting: '❓ ждёт вашего ответа' };
+const STATUS_ICON = { busy: '⚙️', idle: '☕', waiting: '❓' };
 
-async function askProject(chatId, intro = 'Выберите проект:') {
-  projectChoices = await projects();
-  if (!projectChoices.length) return reply(chatId, 'Не вижу ни одного проекта в OpenChamber. Откройте проект в приложении и повторите /project.');
-  return reply(chatId, intro, { reply_markup: { inline_keyboard: projectButtons(projectChoices) } });
+/** Короткие ключи для кнопок (у Telegram лимит 64 байта на кнопку). */
+const keyOf = new Map();
+const sidOf = new Map();
+let keySeq = 0;
+function k(sid) {
+  if (!keyOf.has(sid)) {
+    const key = (++keySeq).toString(36);
+    keyOf.set(sid, key);
+    sidOf.set(key, sid);
+  }
+  return keyOf.get(sid);
 }
+
+const statusCache = new Map(); // sid -> { at, status }
+async function statusOf(sid) {
+  const c = statusCache.get(sid);
+  if (c && Date.now() - c.at < 3000) return c.status;
+  let st = 'idle';
+  try {
+    st = (await host.sessions.status(sid)).status;
+  } catch {
+    st = 'idle';
+  }
+  statusCache.set(sid, { at: Date.now(), status: st });
+  return st;
+}
+
+/** Помощники задачи, которые сейчас работают. */
+async function busyHelpers(sid) {
+  try {
+    const kids = listOf(await ocGet('/api/session/active')).map(normSession).filter((x) => x && x.parentId === sid);
+    const out = [];
+    for (const kid of kids) if ((await statusOf(kid.id)) !== 'idle') out.push(kid);
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+const ago = (ms) => {
+  if (!ms || ms < 1e12) return '';
+  const m = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (m < 1) return 'только что';
+  if (m < 60) return `${m} мин назад`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} ч назад`;
+  return `${Math.round(h / 24)} д назад`;
+};
+const cut = (s, n) => (String(s).length > n ? String(s).slice(0, n - 1) + '…' : String(s));
+const helpersLine = (list) =>
+  list.length ? `👥 Помощники: ${[...new Set(list.map((x) => `${ROLE_ICON[x.agent] || '🤖'} ${ROLE[x.agent] || x.agent || 'помощник'}`))].join(', ')}` : '';
 
 async function currentTarget() {
   await loadWorktrees();
@@ -339,6 +386,418 @@ async function currentTarget() {
   }
   if (!state.project) return null;
   return leadSession(state.project);
+}
+
+const openAsks = () => {
+  for (const [id, a] of asks) if (a.at && Date.now() - a.at > 24 * 3600 * 1000) asks.delete(id); // старше суток — уже не ждут
+  return [...asks.entries()].filter(([, a]) => a.kind);
+};
+
+// ── экраны: каждый возвращает { text, rows } ──
+
+async function screenHome() {
+  if (!state.project) {
+    return {
+      text: '🏠 <b>Главное меню</b>\n\nСначала выберите проект — дальше всё общение идёт с его руководителем.',
+      rows: [[{ text: '📁 Выбрать проект', callback_data: 'nav:proj' }], [{ text: '❔ Как пользоваться', callback_data: 'nav:help' }]],
+    };
+  }
+  const t = await currentTarget();
+  const lines = ['🏠 <b>Главное меню</b>', '', `📁 Проект: <b>${esc(state.project.name)}</b>`];
+  const rows = [];
+  let st = null;
+  if (t) {
+    st = await statusOf(t.id);
+    const helpers = await busyHelpers(t.id);
+    lines.push(`💬 Пишу: <b>${esc(roleTitle(t))}</b>`);
+    lines.push(`${STATUS_RU[st] || st}${helpers.length && st === 'idle' ? ' · ждёт помощников' : ''}`);
+    if (helpers.length) lines.push(helpersLine(helpers));
+  } else {
+    lines.push('💬 Задач пока нет — напишите сообщение, и руководитель начнёт новую.');
+  }
+  const pending = openAsks();
+  if (pending.length) lines.push('', `❗ Ждут вашего ответа: <b>${pending.length}</b>`);
+  lines.push('', '<i>Чтобы написать — просто отправьте сообщение.</i>');
+
+  if (pending.length) rows.push([{ text: `❗ Ответить на вопросы (${pending.length})`, callback_data: 'nav:asks' }]);
+  rows.push([{ text: '📋 Задачи · кому пишу', callback_data: 'nav:tasks' }, { text: '🆕 Новая задача', callback_data: 'act:new' }]);
+  if (t && st === 'busy') rows.push([{ text: '⏹ Остановить', callback_data: `act:stop:${k(t.id)}` }]);
+  rows.push([{ text: '📁 Сменить проект', callback_data: 'nav:proj' }, { text: '🔄 Обновить', callback_data: 'nav:home' }]);
+  return { text: lines.join('\n'), rows };
+}
+
+let projectChoices = [];
+async function screenProjects() {
+  projectChoices = await projects();
+  if (!projectChoices.length) return { text: 'Не вижу проектов. Откройте проект в OpenChamber и нажмите «Обновить».', rows: [[{ text: '🔄 Обновить', callback_data: 'nav:proj' }]] };
+  const rows = projectChoices
+    .slice(0, 12)
+    .map((p, i) => [{ text: `${state.project && sameDir(state.project.directory, p.directory) ? '✅' : '📁'} ${p.name}${p.updated ? ` · ${ago(p.updated)}` : ''}`, callback_data: `proj:${i}` }]);
+  if (state.project) rows.push([{ text: '⬅ Назад', callback_data: 'nav:home' }]);
+  return { text: '📁 <b>Выберите проект</b>\n\nСообщения будут уходить руководителю этого проекта.', rows };
+}
+
+async function screenTasks() {
+  if (!state.project) return screenProjects();
+  await loadWorktrees();
+  const all = (await recentSessions()).filter((s) => !s.parentId && inProject(s, state.project)).slice(0, 10);
+  const cur = await currentTarget();
+  const rows = [];
+  const lines = [`📋 <b>Задачи</b> · ${esc(state.project.name)}`, ''];
+  if (!all.length) lines.push('Задач пока нет.');
+  for (const s of all) {
+    const st = await statusOf(s.id);
+    const mark = cur && cur.id === s.id ? '👉 ' : '';
+    lines.push(`${mark}${STATUS_ICON[st] || '•'} <b>${esc(cut(s.title, 40))}</b>${ago(s.updated) ? ` · ${ago(s.updated)}` : ''}`);
+    rows.push([{ text: `${cur && cur.id === s.id ? '👉' : STATUS_ICON[st] || '•'} ${cut(s.title, 45)}`, callback_data: `task:${k(s.id)}` }]);
+  }
+  lines.push('', '<i>⚙️ работает · ☕ свободна · ❓ ждёт ответа · 👉 сюда сейчас пишу</i>');
+  rows.push([{ text: '🆕 Новая задача', callback_data: 'act:new' }, { text: '⬅ Меню', callback_data: 'nav:home' }]);
+  return { text: lines.join('\n'), rows };
+}
+
+async function screenTask(sid) {
+  const s = await sessionInfo(sid);
+  if (!s) return { text: 'Задача не найдена.', rows: [[{ text: '⬅ Задачи', callback_data: 'nav:tasks' }]] };
+  const st = await statusOf(sid);
+  const helpers = await busyHelpers(sid);
+  const cur = await currentTarget();
+  const isCur = cur && cur.id === sid;
+  let last = null;
+  try {
+    last = await lastReplyText(sid);
+  } catch {
+    /* нет ответа */
+  }
+  const lines = [
+    `${ROLE_ICON[s.agent] || '💬'} <b>${esc(s.title)}</b>`,
+    `<i>📁 ${esc(projectName(sessionDir(s)) || '')}${ago(s.updated) ? ` · обновлено ${ago(s.updated)}` : ''}</i>`,
+    '',
+    `${STATUS_RU[st] || st}${helpers.length && st === 'idle' ? ' · ждёт помощников' : ''}`,
+  ];
+  if (helpers.length) lines.push(helpersLine(helpers));
+  if (isCur) lines.push('👉 Сейчас сообщения уходят сюда');
+  if (last) lines.push('', '<b>Последний ответ:</b>', `<blockquote>${esc(cut(last.text.replace(/\n{2,}/g, '\n'), 500))}</blockquote>`);
+  const key = k(sid);
+  const rows = [];
+  if (!isCur) rows.push([{ text: '💬 Писать сюда', callback_data: `act:target:${key}` }]);
+  if (last && last.text.length > 500) rows.push([{ text: '📜 Показать ответ полностью', callback_data: `act:full:${key}` }]);
+  const ctl = [];
+  if (st === 'busy') ctl.push({ text: '⏹ Остановить', callback_data: `act:stop:${key}` });
+  ctl.push({ text: '🔁 Повторить', callback_data: `act:retry:${key}` });
+  rows.push(ctl);
+  rows.push([{ text: '⬅ Задачи', callback_data: 'nav:tasks' }, { text: '🏠 Меню', callback_data: 'nav:home' }]);
+  return { text: lines.join('\n'), rows };
+}
+
+function screenAsks() {
+  const list = openAsks();
+  if (!list.length) return { text: '✅ Сейчас никто не ждёт вашего ответа.', rows: [[{ text: '⬅ Меню', callback_data: 'nav:home' }]] };
+  const rows = list.slice(0, 10).map(([id, a]) => [{ text: `${a.kind === 'perm' ? '🔐' : a.kind === 'retry' ? '❌' : '❓'} ${cut(a.title || 'Запрос', 50)}`, callback_data: `ask:${id}` }]);
+  rows.push([{ text: '⬅ Меню', callback_data: 'nav:home' }]);
+  return { text: '❗ <b>Ждут вашего ответа</b>\n\nНажмите, чтобы ответить.', rows };
+}
+
+const screenHelp = () => ({ text: HELP, rows: [[{ text: '⬅ Меню', callback_data: 'nav:home' }]] });
+
+/** Показать экран: правкой того же сообщения, либо новым сообщением-меню. */
+async function show(chatId, screen, editId) {
+  const markup = { inline_keyboard: screen.rows };
+  if (editId) {
+    try {
+      await tg('editMessageText', { chat_id: chatId, message_id: editId, text: screen.text, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: markup });
+      return editId;
+    } catch (e) {
+      if (/not modified/i.test(String(e.message))) return editId;
+    }
+  }
+  // старое меню убираем, чтобы в чате было одно живое
+  if (state.menuMsgId && state.menuMsgId !== editId) {
+    tg('editMessageReplyMarkup', { chat_id: chatId, message_id: state.menuMsgId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+  }
+  const m = await reply(chatId, screen.text, { reply_markup: markup });
+  state.menuMsgId = m.message_id;
+  save();
+  return m.message_id;
+}
+
+async function sendToAgent(chatId, sessionId, text) {
+  try {
+    await watch(sessionId);
+    await host.sessions.send(sessionId, text);
+    statusCache.delete(sessionId);
+    const s = await sessionInfo(sessionId);
+    await reply(chatId, `📨 Отправлено → <b>${esc(roleTitle(s))}</b>\n<i>Ответ придёт сюда.</i>`, {
+      reply_markup: { inline_keyboard: [[{ text: '🏠 Меню', callback_data: 'nav:home' }]] },
+    });
+  } catch (e) {
+    await reply(chatId, `⚠️ Не удалось отправить: ${esc(e.message)}`);
+  }
+}
+
+async function startNew(chatId, text) {
+  if (!state.project) return show(chatId, await screenProjects());
+  try {
+    const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
+    state.target = r.sessionId;
+    void watch(r.sessionId);
+    save();
+    await reply(chatId, `🆕 Новая задача в <b>${esc(state.project.name)}</b> начата.\n💬 Дальше пишу сюда. Ответ руководителя придёт в этот чат.`, {
+      reply_markup: { inline_keyboard: [[{ text: '🏠 Меню', callback_data: 'nav:home' }]] },
+    });
+  } catch (e) {
+    await reply(chatId, `⚠️ Не удалось начать задачу: ${esc(e.message)}`);
+  }
+}
+
+function projectName(dir) {
+  if (!dir) return '';
+  const p = (state.ocProjects || []).find((x) => underDir(dir, x.directory));
+  return p ? p.name : baseName(dir);
+}
+
+function whereHtml(s, proj) {
+  const icon = (s.agent && ROLE_ICON[s.agent]) || '🤖';
+  const role = s.agent ? ROLE[s.agent] || s.agent : 'Агент';
+  return `${icon} <b>${esc(role)}</b> · ${esc(s.title)}${proj ? `\n<i>📁 ${esc(proj)}</i>` : ''}`;
+}
+
+const ROLE_ICON = { lead: '🧑‍💼', developer: '👨‍💻', reviewer: '🔍', integrator: '🧩', tester: '🧪', explore: '🗺', general: '🤖' };
+
+function roleTitle(s) {
+  if (!s) return 'сессия';
+  const role = s.agent ? ROLE[s.agent] || s.agent : '';
+  return role ? `${role} · ${s.title}` : s.title;
+}
+
+async function onCommand(chatId, cmd, arg) {
+  switch (cmd) {
+    case 'start':
+    case 'menu':
+      return show(chatId, await screenHome());
+    case 'help':
+      return show(chatId, screenHelp());
+    case 'project':
+    case 'projects':
+      return show(chatId, await screenProjects());
+    case 'tasks':
+    case 'sessions':
+      return show(chatId, await screenTasks());
+    case 'new':
+      if (arg) return startNew(chatId, arg);
+      return askNewTask(chatId);
+    case 'status':
+      return show(chatId, await screenHome());
+    case 'stop': {
+      const t = await currentTarget();
+      if (!t) return reply(chatId, 'Останавливать нечего.');
+      return stopTask(chatId, t.id);
+    }
+    case 'cancel':
+      state.pending = null;
+      save();
+      return show(chatId, await screenHome());
+    default:
+      return show(chatId, await screenHome());
+  }
+}
+
+async function askNewTask(chatId, editId) {
+  if (!state.project) return show(chatId, await screenProjects(), editId);
+  state.pending = { kind: 'new' };
+  save();
+  return show(
+    chatId,
+    {
+      text: `🆕 <b>Новая задача</b> · ${esc(state.project.name)}\n\nНапишите, что нужно сделать — следующим сообщением. Задачу получит новый руководитель.`,
+      rows: [[{ text: '✖ Отмена', callback_data: 'act:cancel' }]],
+    },
+    editId,
+  );
+}
+
+async function stopTask(chatId, sid) {
+  try {
+    const r = await host.sessions.stop(sid);
+    statusCache.delete(sid);
+    return reply(chatId, r.stopped ? '⏹ Остановил.' : 'Сейчас ничего не выполнялось.');
+  } catch (e) {
+    return reply(chatId, `⚠️ Не удалось остановить: ${esc(e.message)}`);
+  }
+}
+
+async function onText(chatId, msg) {
+  const text = String(msg.text || '').trim();
+  if (!text) return;
+  if (KEY_CMD[text]) return onCommand(chatId, KEY_CMD[text], '');
+  if (text.startsWith('/')) {
+    const [c, ...rest] = text.slice(1).split(/\s+/);
+    return onCommand(chatId, c.split('@')[0].toLowerCase(), rest.join(' ').trim());
+  }
+  // заполнение формы агента
+  if (state.pending && state.pending.kind === 'form') return formText(chatId, text);
+  if (state.pending && state.pending.kind === 'new') {
+    state.pending = null;
+    save();
+    return startNew(chatId, text);
+  }
+  // ответ на сообщение бота — в ту задачу
+  const replyTo = msg.reply_to_message && state.msgSession[msg.reply_to_message.message_id];
+  if (replyTo) return sendToAgent(chatId, replyTo, text);
+  if (!state.project) return show(chatId, await screenProjects());
+  const t = await currentTarget();
+  if (!t) return startNew(chatId, text);
+  return sendToAgent(chatId, t.id, text);
+}
+
+// ───────────────────────── кнопки ─────────────────────────
+
+/** Ожидающие ответа запросы: короткий id кнопки -> данные (callback_data ограничен 64 байтами). */
+const asks = new Map();
+const askId = () => crypto.randomBytes(4).toString('hex');
+
+async function onCallback(q) {
+  const chatId = q.message && q.message.chat.id;
+  const msgId = q.message && q.message.message_id;
+  const data = String(q.data || '');
+  const done = (text) => tg('answerCallbackQuery', { callback_query_id: q.id, text: text || undefined }).catch(() => {});
+  const clearButtons = (note) =>
+    tg('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } })
+      .then(() => (note ? reply(chatId, note) : null))
+      .catch(() => {});
+  try {
+    const [kind, a, b] = data.split(':');
+    // ── навигация по меню (правим то же сообщение) ──
+    if (kind === 'nav') {
+      await done();
+      const screen =
+        a === 'home' ? await screenHome() : a === 'proj' ? await screenProjects() : a === 'tasks' ? await screenTasks() : a === 'asks' ? screenAsks() : screenHelp();
+      return show(chatId, screen, msgId);
+    }
+    if (kind === 'proj') {
+      const p = projectChoices[Number(a)];
+      if (!p) return done('Список устарел');
+      state.project = p;
+      state.target = null;
+      save();
+      await done(p.name);
+      return show(chatId, await screenHome(), msgId);
+    }
+    if (kind === 'task') {
+      await done();
+      return show(chatId, await screenTask(sidOf.get(a)), msgId);
+    }
+    if (kind === 'act') {
+      const sid = b ? sidOf.get(b) : null;
+      if (a === 'new') {
+        await done();
+        return askNewTask(chatId, msgId);
+      }
+      if (a === 'cancel') {
+        state.pending = null;
+        save();
+        await done('Отменено');
+        return show(chatId, await screenHome(), msgId);
+      }
+      if (!sid) return done('Список устарел — откройте меню заново');
+      if (a === 'target') {
+        state.target = sid;
+        save();
+        await done('Теперь пишу сюда');
+        return show(chatId, await screenHome(), msgId);
+      }
+      if (a === 'reply') {
+        state.target = sid;
+        save();
+        const s = await sessionInfo(sid);
+        await done('Пишите');
+        return reply(chatId, `💬 Пишите — следующее сообщение уйдёт в <b>${esc(roleTitle(s))}</b>.`, {
+          reply_markup: { force_reply: true, input_field_placeholder: `Ответ: ${cut((s && s.title) || '', 40)}` },
+        });
+      }
+      if (a === 'stop') {
+        await done();
+        await stopTask(chatId, sid);
+        return show(chatId, await screenTask(sid), msgId);
+      }
+      if (a === 'retry') {
+        await host.sessions.retry(sid);
+        await done('Повторяю');
+        return reply(chatId, '🔁 Повторил последний запрос.');
+      }
+      if (a === 'full') {
+        await done();
+        const r = await lastReplyText(sid);
+        const s = await sessionInfo(sid);
+        if (r) await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid, buttons: replyButtons(sid) });
+        return;
+      }
+      return done();
+    }
+    // ── ответы на вопросы и разрешения ──
+    if (kind === 'ask') {
+      const ask = asks.get(a);
+      await done();
+      if (!ask) return show(chatId, screenAsks(), msgId);
+      return resendAsk(a, ask);
+    }
+    const ask = asks.get(a);
+    if (!ask) {
+      await done('Уже не актуально');
+      return clearButtons();
+    }
+    if (kind === 'perm') {
+      const decision = b === 'y' ? 'allow' : 'deny';
+      await host.sessions.answerPermission(ask.sessionId, ask.requestId, { decision });
+      asks.delete(a);
+      await done(decision === 'allow' ? 'Разрешено' : 'Отклонено');
+      return clearButtons(decision === 'allow' ? '✅ Разрешено' : '🚫 Отклонено');
+    }
+    if (kind === 'retry') {
+      await host.sessions.retry(ask.sessionId);
+      asks.delete(a);
+      await done('Повторяю');
+      return clearButtons('🔁 Повторил последний запрос');
+    }
+    if (kind === 'opt') return formChoice(chatId, q, ask, a, b);
+    return done();
+  } catch (e) {
+    const gone = /404|not found|settled/i.test(String(e.message));
+    await done(gone ? 'Уже отвечено в приложении' : 'Ошибка');
+    if (gone) {
+      const [, id] = data.split(':');
+      asks.delete(id);
+      return clearButtons('Этот запрос уже закрыт в OpenChamber.');
+    }
+    return reply(chatId, `⚠️ Ошибка: ${esc(e.message)}`);
+  }
+}
+
+/** Кнопки под сообщением агента. */
+const replyButtons = (sid) => [[{ text: '💬 Ответить', callback_data: `act:reply:${k(sid)}` }, { text: '🏠 Меню', callback_data: 'nav:home' }]];
+
+/** Повторно показать вопрос / разрешение из списка «Ждут ответа». */
+async function resendAsk(id, a) {
+  if (a.kind === 'perm') {
+    return sendOwner({
+      html: a.html,
+      body: a.body,
+      buttons: [[{ text: '✅ Разрешить', callback_data: `perm:${id}:y` }, { text: '🚫 Отклонить', callback_data: `perm:${id}:n` }]],
+      sessionId: a.sessionId,
+    });
+  }
+  if (a.kind === 'retry') {
+    return sendOwner({ html: a.html, body: a.body, buttons: [[{ text: '🔁 Повторить', callback_data: `retry:${id}` }]], sessionId: a.sessionId });
+  }
+  if (a.kind === 'form') {
+    if (!state.pending || state.pending.formId !== a.formId) {
+      state.pending = { kind: 'form', sessionId: a.sessionId, formId: a.formId, fields: a.fields, i: 0, values: {} };
+      save();
+    }
+    await sendOwner({ html: a.html, body: '', sessionId: a.sessionId });
+    return askField(state.ownerId);
+  }
+  return null;
 }
 
 // ───────────── ответы руководителя, которые не приходят событием ─────────────
@@ -448,229 +907,13 @@ async function watchTick() {
       w.baseline = hashText(r.text);
       markDelivered(sid, r.text);
       const s = (await sessionInfo(sid)) || { id: sid, title: 'Сессия', agent: null };
-      await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid });
+      await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid, buttons: replyButtons(sid) });
     } catch (e) {
       if (/404|not found/i.test(String(e.message))) watches.delete(sid);
     }
   }
 }
 setInterval(() => void watchTick().catch((e) => log('наблюдение', e)), 4000);
-
-async function sendToAgent(chatId, sessionId, text) {
-  try {
-    await watch(sessionId);
-    await host.sessions.send(sessionId, text);
-    const s = await sessionInfo(sessionId);
-    await reply(chatId, `📨 <i>${esc(roleTitle(s))}</i> — получил, ответ пришлю сюда`);
-  } catch (e) {
-    await reply(chatId, `Не удалось отправить: ${esc(e.message)}`);
-  }
-}
-
-async function startNew(chatId, text) {
-  if (!state.project) return askProject(chatId, 'Сначала выберите проект:');
-  try {
-    const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
-    state.target = r.sessionId;
-    void watch(r.sessionId);
-    save();
-    await reply(chatId, `🆕 Начал новую задачу в <b>${esc(state.project.name)}</b>. Ответ руководителя пришлю сюда.`);
-  } catch (e) {
-    await reply(chatId, `Не удалось начать задачу: ${esc(e.message)}`);
-  }
-}
-
-function projectName(dir) {
-  if (!dir) return '';
-  const p = (state.ocProjects || []).find((x) => underDir(dir, x.directory));
-  return p ? p.name : baseName(dir);
-}
-
-function whereHtml(s, proj) {
-  const icon = (s.agent && ROLE_ICON[s.agent]) || '🤖';
-  const role = s.agent ? ROLE[s.agent] || s.agent : 'Агент';
-  return `${icon} <b>${esc(role)}</b> · ${esc(s.title)}${proj ? `\n<i>📁 ${esc(proj)}</i>` : ''}`;
-}
-
-const ROLE_ICON = { lead: '🧑‍💼', developer: '👨‍💻', reviewer: '🔍', integrator: '🧩', tester: '🧪', explore: '🗺', general: '🤖' };
-
-function roleTitle(s) {
-  if (!s) return 'сессия';
-  const role = s.agent ? ROLE[s.agent] || s.agent : '';
-  return role ? `${role} · ${s.title}` : s.title;
-}
-
-async function onCommand(chatId, cmd, arg) {
-  switch (cmd) {
-    case 'start':
-    case 'help':
-      if (!state.project) {
-        await reply(chatId, HELP);
-        return askProject(chatId);
-      }
-      return reply(chatId, `${HELP}\n\nТекущий проект: <b>${esc(state.project.name)}</b>`);
-    case 'project':
-    case 'projects':
-      return askProject(chatId);
-    case 'new':
-      if (!state.project) return askProject(chatId, 'Сначала выберите проект:');
-      if (arg) return startNew(chatId, arg);
-      state.pending = { kind: 'new' };
-      save();
-      return reply(chatId, `Напишите задачу для нового руководителя в <b>${esc(state.project.name)}</b>:`, {
-        reply_markup: { force_reply: true, input_field_placeholder: 'Что нужно сделать?' },
-      });
-    case 'sessions': {
-      if (!state.project) return askProject(chatId, 'Сначала выберите проект:');
-      await loadWorktrees();
-    const all = (await recentSessions()).filter((s) => !s.parentId && inProject(s, state.project)).slice(0, 10);
-      sessionChoices = all;
-      if (!all.length) return reply(chatId, 'В этом проекте пока нет сессий. Напишите задачу — начну новую.');
-      const cur = await currentTarget();
-      return reply(chatId, `Сессии <b>${esc(state.project.name)}</b> — кому писать:`, {
-        reply_markup: {
-          inline_keyboard: all.map((s, i) => [{ text: `${cur && cur.id === s.id ? '✅' : (s.agent && ROLE_ICON[s.agent]) || '💬'} ${s.title}`.slice(0, 60), callback_data: `s:${i}` }]),
-        },
-      });
-    }
-    case 'status': {
-      if (!state.project) return reply(chatId, 'Проект не выбран. /project');
-      const t = await currentTarget();
-      if (!t) return reply(chatId, `Проект <b>${esc(state.project.name)}</b>. Сессий пока нет — напишите задачу.`);
-      let st = '';
-      try {
-        st = (await host.sessions.status(t.id)).status;
-      } catch {
-        st = 'неизвестно';
-      }
-      let ru = { idle: '☕ свободен', busy: '⚙️ работает', waiting: '❓ ждёт вашего ответа' }[st] || st;
-      if (st === 'idle') {
-        try {
-          const kids = listOf(await ocGet('/api/session/active')).map(normSession).filter((x) => x && x.parentId === t.id);
-          if (kids.length) ru = `⏳ ждёт помощников: ${[...new Set(kids.map((k) => ROLE[k.agent] || k.agent || 'помощник'))].join(', ')}`;
-        } catch {
-          /* нет данных */
-        }
-      }
-      return reply(chatId, `📁 <b>${esc(state.project.name)}</b>\n${(t.agent && ROLE_ICON[t.agent]) || '💬'} ${esc(roleTitle(t))}\n\n${ru}`, { reply_markup: MENU });
-    }
-    case 'stop': {
-      const t = await currentTarget();
-      if (!t) return reply(chatId, 'Останавливать нечего.');
-      try {
-        const r = await host.sessions.stop(t.id);
-        return reply(chatId, r.stopped ? '⏹ Остановил.' : 'Сейчас ничего не выполнялось.');
-      } catch (e) {
-        return reply(chatId, `Не удалось остановить: ${esc(e.message)}`);
-      }
-    }
-    case 'cancel':
-      if (!state.pending) return reply(chatId, 'Отменять нечего.');
-      state.pending = null;
-      save();
-      return reply(chatId, 'Отменено. Сообщения снова уходят руководителю.');
-    default:
-      return reply(chatId, 'Не знаю такой команды. /help');
-  }
-}
-
-async function onText(chatId, msg) {
-  const text = String(msg.text || '').trim();
-  if (!text) return;
-  if (MENU_CMD[text]) return onCommand(chatId, MENU_CMD[text], '');
-  if (text.startsWith('/')) {
-    const [c, ...rest] = text.slice(1).split(/\s+/);
-    return onCommand(chatId, c.split('@')[0].toLowerCase(), rest.join(' ').trim());
-  }
-  // заполнение формы агента
-  if (state.pending && state.pending.kind === 'form') return formText(chatId, text);
-  if (state.pending && state.pending.kind === 'new') {
-    state.pending = null;
-    save();
-    return startNew(chatId, text);
-  }
-  // ответ на сообщение бота — в ту сессию
-  const replyTo = msg.reply_to_message && state.msgSession[msg.reply_to_message.message_id];
-  if (replyTo) return sendToAgent(chatId, replyTo, text);
-  if (!state.project) return askProject(chatId, 'Сначала выберите проект, потом пишите руководителю:');
-  const t = await currentTarget();
-  if (!t) return startNew(chatId, text);
-  return sendToAgent(chatId, t.id, text);
-}
-
-// ───────────────────────── кнопки ─────────────────────────
-
-/** Ожидающие ответа запросы: короткий id кнопки -> данные (callback_data ограничен 64 байтами). */
-const asks = new Map();
-const askId = () => crypto.randomBytes(4).toString('hex');
-
-async function onCallback(q) {
-  const chatId = q.message && q.message.chat.id;
-  const data = String(q.data || '');
-  const done = (text) => tg('answerCallbackQuery', { callback_query_id: q.id, text: text || undefined }).catch(() => {});
-  const clearButtons = (note) =>
-    tg('editMessageReplyMarkup', { chat_id: chatId, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } })
-      .then(() => (note ? reply(chatId, note) : null))
-      .catch(() => {});
-  try {
-    const [kind, a, b] = data.split(':');
-    if (kind === 'p') {
-      const p = projectChoices[Number(a)];
-      if (!p) return done('Список устарел, наберите /project');
-      state.project = p;
-      state.target = null;
-      save();
-      await done(p.name);
-      await clearButtons();
-      const lead = await leadSession(p);
-      return reply(
-        chatId,
-        `📁 <b>${esc(p.name)}</b>\n\n` +
-          (lead
-            ? `🧑‍💼 Пишу руководителю: <i>${esc(lead.title)}</i>\n\nПросто напишите сообщение. Новая задача — «🆕 Новая задача».`
-            : 'Сессий пока нет — напишите задачу, и руководитель начнёт работу.'),
-        { reply_markup: MENU },
-      );
-    }
-    if (kind === 's') {
-      const s = sessionChoices[Number(a)];
-      if (!s) return done('Список устарел, наберите /sessions');
-      state.target = s.id;
-      save();
-      await done('Выбрано');
-      await clearButtons();
-      return reply(chatId, `Пишу в: <i>${esc(roleTitle(s))}</i>`);
-    }
-    const ask = asks.get(a);
-    if (!ask) {
-      await done('Уже не актуально');
-      return clearButtons();
-    }
-    if (kind === 'perm') {
-      const decision = b === 'y' ? 'allow' : 'deny';
-      await host.sessions.answerPermission(ask.sessionId, ask.requestId, { decision });
-      asks.delete(a);
-      await done(decision === 'allow' ? 'Разрешено' : 'Отклонено');
-      return clearButtons(decision === 'allow' ? '✅ Разрешено' : '🚫 Отклонено');
-    }
-    if (kind === 'retry') {
-      await host.sessions.retry(ask.sessionId);
-      asks.delete(a);
-      await done('Повторяю');
-      return clearButtons('🔁 Повторил последний запрос');
-    }
-    if (kind === 'opt') {
-      // выбор варианта в поле формы
-      return formChoice(chatId, q, ask, a, b);
-    }
-    return done();
-  } catch (e) {
-    const gone = /404|not found|settled/i.test(String(e.message));
-    await done(gone ? 'Уже отвечено в приложении' : 'Ошибка');
-    if (gone) return clearButtons('Этот запрос уже закрыт в OpenChamber.');
-    return reply(chatId, `Ошибка: ${esc(e.message)}`);
-  }
-}
 
 // ───────────────────────── формы (вопросы агента) ─────────────────────────
 
@@ -749,6 +992,7 @@ async function formText(chatId, text) {
 
 async function finishForm(chatId) {
   const p = state.pending;
+  for (const [id, a] of asks) if (a.kind === 'form' && a.formId === p.formId) asks.delete(id);
   state.pending = null;
   save();
   try {
@@ -777,15 +1021,17 @@ async function onSessionEvent(req) {
       const body = (c.reply || '').trim() || '(без текста)';
       if (wasDelivered(ev.session.id, body)) return; // уже прислали, пока помощники работали
       markDelivered(ev.session.id, body);
-      await sendOwner({ html: where, body: c.replyTruncated ? body + '\n…' : body, markdown: true, sessionId: ev.session.id });
+      await sendOwner({ html: where, body: c.replyTruncated ? body + '\n…' : body, markdown: true, sessionId: ev.session.id, buttons: replyButtons(ev.session.id) });
       return;
     }
     case 'turn-failed': {
       const id = askId();
-      asks.set(id, { sessionId: ev.session.id });
+      const html = `❌ ${where}\n<b>Ошибка</b>`;
+      const body = c.error ? `${c.error.message || c.error.type}` : '';
+      asks.set(id, { at: Date.now(), kind: 'retry', sessionId: ev.session.id, title: `Ошибка: ${s.title}`, html, body });
       await sendOwner({
-        html: `❌ ${where}\n<b>Ошибка</b>`,
-        body: c.error ? `${c.error.message || c.error.type}` : '',
+        html,
+        body,
         buttons: [[{ text: '🔁 Повторить', callback_data: `retry:${id}` }]],
         sessionId: ev.session.id,
       });
@@ -793,12 +1039,13 @@ async function onSessionEvent(req) {
     }
     case 'permission-asked': {
       const id = askId();
-      asks.set(id, { sessionId: ev.session.id, requestId: ev.permission && ev.permission.requestId });
       const detail = [c.action && `Действие: ${c.action}`, c.resources && c.resources.length && `Что: ${c.resources.slice(0, 6).join(', ')}`, c.message]
         .filter(Boolean)
         .join('\n');
+      const html = `🔐 ${where}\n<b>Просит разрешение</b>`;
+      asks.set(id, { at: Date.now(), kind: 'perm', sessionId: ev.session.id, requestId: ev.permission && ev.permission.requestId, title: `${ROLE[s.agent] || 'Агент'}: ${c.action || 'разрешение'}`, html, body: detail });
       await sendOwner({
-        html: `🔐 ${where}\n<b>Просит разрешение</b>`,
+        html,
         body: detail,
         buttons: [[{ text: '✅ Разрешить', callback_data: `perm:${id}:y` }, { text: '🚫 Отклонить', callback_data: `perm:${id}:n` }]],
         sessionId: ev.session.id,
@@ -808,15 +1055,18 @@ async function onSessionEvent(req) {
     case 'question-asked': {
       const ask = c.ask;
       if (ask && ask.kind === 'form') {
-        await sendOwner({ html: `❓ ${where}\n<b>${esc(ask.title || 'Агент задаёт вопрос')}</b>`, body: '', sessionId: ev.session.id });
+        const html = `❓ ${where}\n<b>${esc(ask.title || 'Агент задаёт вопрос')}</b>`;
+        asks.set('f' + ask.id.slice(-7), { at: Date.now(), kind: 'form', sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], title: ask.title || 'Вопрос агента', html });
+        await sendOwner({ html, body: '', sessionId: ev.session.id });
         state.pending = { kind: 'form', sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], i: 0, values: {} };
         save();
         return askField(state.ownerId);
       }
       await sendOwner({
         html: `❓ ${where}\n<b>${esc((ask && ask.title) || 'Агент ждёт ответа')}</b>`,
-        body: 'Ответьте на это сообщение (свайп → «Ответить») — текст уйдёт агенту.',
+        body: 'Нажмите «💬 Ответить» и напишите ответ — он уйдёт агенту.',
         sessionId: ev.session.id,
+        buttons: replyButtons(ev.session.id),
       });
       return;
     }
@@ -875,8 +1125,8 @@ async function handleUpdate(u) {
       save();
       await host.needsConfiguration(null).catch(() => {});
       await host.emit('status', publicStatus()).catch(() => {});
-      await reply(chatId, '🔗 <b>Готово!</b> Бот привязан к вам — больше никто им пользоваться не сможет.\n\n' + HELP, { reply_markup: MENU });
-      return askProject(chatId);
+      await reply(chatId, '🔗 <b>Готово!</b> Бот привязан к вам — больше никто им пользоваться не сможет.\n\n' + HELP, { reply_markup: KEYBOARD });
+      return show(chatId, await screenProjects());
     }
     if (msg) await reply(chatId, 'Чтобы привязать бота, отправьте <code>/start КОД</code> — код показан в панели Telegram в OpenChamber.');
     return;
@@ -904,13 +1154,10 @@ async function connectBot() {
     await tg('deleteWebhook', {}).catch(() => {});
     await tg('setMyCommands', {
       commands: [
-        { command: 'project', description: 'Выбрать проект' },
-        { command: 'new', description: 'Новая задача руководителю' },
-        { command: 'sessions', description: 'Кому писать' },
-        { command: 'status', description: 'Что сейчас происходит' },
-        { command: 'stop', description: 'Остановить работу' },
-        { command: 'cancel', description: 'Отменить ответ на вопрос' },
-        { command: 'help', description: 'Подсказка' },
+        { command: 'menu', description: '🏠 Главное меню' },
+        { command: 'new', description: '🆕 Новая задача' },
+        { command: 'tasks', description: '📋 Задачи проекта' },
+        { command: 'help', description: '❔ Как пользоваться' },
       ],
     }).catch(() => {});
     await host.needsConfiguration(state.ownerId ? null : `Отправьте боту @${me.username}: /start ${state.pairCode}`).catch(() => {});

@@ -356,18 +356,18 @@ function chunks(text, max = TG_TEXT_MAX) {
   const out = [];
   let rest = String(text || "");
   while (rest.length > max) {
-    let cut = rest.lastIndexOf("\n\n", max);
-    if (cut < max * 0.5) cut = rest.lastIndexOf("\n", max);
-    if (cut < max * 0.5) cut = rest.lastIndexOf(" ", max);
-    if (cut < max * 0.5) cut = max;
-    let piece = rest.slice(0, cut);
+    let cut2 = rest.lastIndexOf("\n\n", max);
+    if (cut2 < max * 0.5) cut2 = rest.lastIndexOf("\n", max);
+    if (cut2 < max * 0.5) cut2 = rest.lastIndexOf(" ", max);
+    if (cut2 < max * 0.5) cut2 = max;
+    let piece = rest.slice(0, cut2);
     if ((piece.match(/```/g) || []).length % 2 === 1) {
       const fence = piece.lastIndexOf("```");
-      if (fence > max * 0.3) cut = fence;
-      piece = rest.slice(0, cut);
+      if (fence > max * 0.3) cut2 = fence;
+      piece = rest.slice(0, cut2);
     }
     out.push(piece);
-    rest = rest.slice(cut).replace(/^\s+/, "");
+    rest = rest.slice(cut2).replace(/^\s+/, "");
   }
   if (rest) out.push(rest);
   return out.length ? out : [""];
@@ -420,7 +420,7 @@ function md(src) {
 function rememberMsg(messageId, sessionId) {
   state.msgSession[messageId] = sessionId;
   const keys = Object.keys(state.msgSession);
-  if (keys.length > MSG_MAP_MAX) for (const k of keys.slice(0, keys.length - MSG_MAP_MAX)) delete state.msgSession[k];
+  if (keys.length > MSG_MAP_MAX) for (const k2 of keys.slice(0, keys.length - MSG_MAP_MAX)) delete state.msgSession[k2];
   save();
 }
 var reply = (chatId, text, extra = {}) => tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true, ...extra });
@@ -432,6 +432,14 @@ async function ocGet(p) {
 }
 var listOf = (j) => Array.isArray(j) ? j : j && (j.data || j.items) || [];
 var sessionCache = /* @__PURE__ */ new Map();
+function toMs(v) {
+  if (typeof v === "string") {
+    const n = Number(v);
+    v = Number.isFinite(n) ? n : Date.parse(v);
+  }
+  if (typeof v !== "number" || !Number.isFinite(v)) return 0;
+  return v < 1e11 ? v * 1e3 : v;
+}
 function normSession(s) {
   if (!s || !s.id) return null;
   const directory = s.directory || s.location && (s.location.directory || s.location.path) || null;
@@ -442,7 +450,7 @@ function normSession(s) {
     parentId: s.parentID || s.parentId || null,
     projectId: s.projectID || s.projectId || null,
     directory,
-    updated: s.time && (s.time.updated || s.time.created) || 0,
+    updated: toMs(s.time && (s.time.updated || s.time.created)),
     archived: !!(s.time && s.time.archived)
   };
 }
@@ -512,43 +520,71 @@ async function leadSession(p) {
   const roots = (await recentSessions()).filter((s) => !s.parentId && inProject(s, p));
   return roots.find((s) => s.agent === "lead") || roots[0] || null;
 }
-var MENU = {
-  keyboard: [
-    [{ text: "\u{1F4C1} \u041F\u0440\u043E\u0435\u043A\u0442" }, { text: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430" }],
-    [{ text: "\u{1F4CB} \u0421\u0435\u0441\u0441\u0438\u0438" }, { text: "\u{1F4CA} \u0421\u0442\u0430\u0442\u0443\u0441" }, { text: "\u23F9 \u0421\u0442\u043E\u043F" }]
-  ],
+var KEYBOARD = {
+  keyboard: [[{ text: "\u{1F3E0} \u041C\u0435\u043D\u044E" }, { text: "\u{1F4CB} \u0417\u0430\u0434\u0430\u0447\u0438" }, { text: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430" }]],
   resize_keyboard: true,
   is_persistent: true,
   input_field_placeholder: "\u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E\u2026"
 };
-var MENU_CMD = { "\u{1F4C1} \u041F\u0440\u043E\u0435\u043A\u0442": "project", "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430": "new", "\u{1F4CB} \u0421\u0435\u0441\u0441\u0438\u0438": "sessions", "\u{1F4CA} \u0421\u0442\u0430\u0442\u0443\u0441": "status", "\u23F9 \u0421\u0442\u043E\u043F": "stop" };
+var KEY_CMD = { "\u{1F3E0} \u041C\u0435\u043D\u044E": "menu", "\u{1F4CB} \u0417\u0430\u0434\u0430\u0447\u0438": "tasks", "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430": "new" };
 var HELP = [
-  "<b>\u041A\u0430\u043A \u0440\u0430\u0431\u043E\u0442\u0430\u0442\u044C</b>",
-  "1. /project \u2014 \u0432\u044B\u0431\u0440\u0430\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442.",
-  "2. \u041F\u0438\u0448\u0438\u0442\u0435 \u043E\u0431\u044B\u0447\u043D\u044B\u043C \u0442\u0435\u043A\u0441\u0442\u043E\u043C \u2014 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0443\u0439\u0434\u0451\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E \u044D\u0442\u043E\u0433\u043E \u043F\u0440\u043E\u0435\u043A\u0442\u0430.",
+  "<b>\u041A\u0430\u043A \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F</b>",
   "",
-  "\u041E\u0442\u0432\u0435\u0442 \u043D\u0430 \u043A\u043E\u043D\u043A\u0440\u0435\u0442\u043D\u043E\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0431\u043E\u0442\u0430 (\u0441\u0432\u0430\u0439\u043F \u2192 \xAB\u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB) \u0443\u0445\u043E\u0434\u0438\u0442 \u0432 \u0442\u0443 \u0441\u0435\u0441\u0441\u0438\u044E, \u043E\u0442\u043A\u0443\u0434\u0430 \u043E\u043D\u043E \u043F\u0440\u0438\u0448\u043B\u043E.",
+  "\u{1F3E0} <b>\u041C\u0435\u043D\u044E</b> \u2014 \u0432\u0441\u0451 \u0443\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u0435 \u0437\u0434\u0435\u0441\u044C: \u043F\u0440\u043E\u0435\u043A\u0442, \u043A\u043E\u043C\u0443 \u043F\u0438\u0448\u0443, \u0437\u0430\u0434\u0430\u0447\u0438, \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430.",
+  "\u{1F4AC} <b>\u041F\u0438\u0441\u0430\u0442\u044C</b> \u2014 \u043F\u0440\u043E\u0441\u0442\u043E \u043E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 \u0442\u0435\u043A\u0441\u0442. \u041E\u043D \u0443\u0439\u0434\u0451\u0442 \u0442\u043E\u043C\u0443, \u043A\u0442\u043E \u0443\u043A\u0430\u0437\u0430\u043D \u0432 \u0441\u0442\u0440\u043E\u043A\u0435 \xAB\u041F\u0438\u0448\u0443\xBB.",
+  "\u{1F195} <b>\u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430</b> \u2014 \u043D\u043E\u0432\u044B\u0439 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044C \u0432 \u0442\u0435\u043A\u0443\u0449\u0435\u043C \u043F\u0440\u043E\u0435\u043A\u0442\u0435.",
+  "\u{1F4CB} <b>\u0417\u0430\u0434\u0430\u0447\u0438</b> \u2014 \u0432\u0441\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u043F\u0440\u043E\u0435\u043A\u0442\u0430; \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u043B\u044E\u0431\u0443\u044E, \u0447\u0442\u043E\u0431\u044B \u043F\u043E\u0441\u043C\u043E\u0442\u0440\u0435\u0442\u044C \u0435\u0451 \u0438\u043B\u0438 \u043F\u0438\u0441\u0430\u0442\u044C \u0442\u0443\u0434\u0430.",
   "",
-  "/new \u2014 \u043D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 (\u043D\u043E\u0432\u0430\u044F \u0441\u0435\u0441\u0441\u0438\u044F \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F) \u0432 \u0442\u0435\u043A\u0443\u0449\u0435\u043C \u043F\u0440\u043E\u0435\u043A\u0442\u0435",
-  "/sessions \u2014 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435 \u0441\u0435\u0441\u0441\u0438\u0438 \u043F\u0440\u043E\u0435\u043A\u0442\u0430, \u0432\u044B\u0431\u0440\u0430\u0442\u044C, \u043A\u043E\u043C\u0443 \u043F\u0438\u0441\u0430\u0442\u044C",
-  "/status \u2014 \u0447\u0442\u043E \u0441\u0435\u0439\u0447\u0430\u0441 \u043F\u0440\u043E\u0438\u0441\u0445\u043E\u0434\u0438\u0442",
-  "/stop \u2014 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0442\u0435\u043A\u0443\u0449\u0443\u044E \u0440\u0430\u0431\u043E\u0442\u0443",
-  "/cancel \u2014 \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u0432\u0432\u043E\u0434 \u043E\u0442\u0432\u0435\u0442\u0430 \u043D\u0430 \u0432\u043E\u043F\u0440\u043E\u0441 \u0430\u0433\u0435\u043D\u0442\u0430",
-  "/help \u2014 \u044D\u0442\u0430 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430"
+  "\u041E\u0442\u0432\u0435\u0442\u044B \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F, \u0432\u043E\u043F\u0440\u043E\u0441\u044B \u0438 \u0437\u0430\u043F\u0440\u043E\u0441\u044B \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0439 \u043F\u0440\u0438\u0445\u043E\u0434\u044F\u0442 \u0441\u0430\u043C\u0438.",
+  "\u041F\u043E\u0434 \u043A\u0430\u0436\u0434\u044B\u043C \u043E\u0442\u0432\u0435\u0442\u043E\u043C \u0435\u0441\u0442\u044C \u043A\u043D\u043E\u043F\u043A\u0430 \xAB\u{1F4AC} \u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB \u2014 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u0439 \u0442\u0435\u043A\u0441\u0442 \u0443\u0439\u0434\u0451\u0442 \u0432 \u044D\u0442\u0443 \u0437\u0430\u0434\u0430\u0447\u0443."
 ].join("\n");
-function projectButtons(list) {
-  const btn = list.slice(0, 12).map((p, i) => ({ text: `${state.project && sameDir(state.project.directory, p.directory) ? "\u2705" : "\u{1F4C1}"} ${p.name}`, callback_data: `p:${i}` }));
-  const rows = [];
-  for (let i = 0; i < btn.length; i += 2) rows.push(btn.slice(i, i + 2));
-  return rows;
+var STATUS_RU = { busy: "\u2699\uFE0F \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442", idle: "\u2615 \u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D", waiting: "\u2753 \u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430" };
+var STATUS_ICON = { busy: "\u2699\uFE0F", idle: "\u2615", waiting: "\u2753" };
+var keyOf = /* @__PURE__ */ new Map();
+var sidOf = /* @__PURE__ */ new Map();
+var keySeq = 0;
+function k(sid) {
+  if (!keyOf.has(sid)) {
+    const key = (++keySeq).toString(36);
+    keyOf.set(sid, key);
+    sidOf.set(key, sid);
+  }
+  return keyOf.get(sid);
 }
-var projectChoices = [];
-var sessionChoices = [];
-async function askProject(chatId, intro = "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:") {
-  projectChoices = await projects();
-  if (!projectChoices.length) return reply(chatId, "\u041D\u0435 \u0432\u0438\u0436\u0443 \u043D\u0438 \u043E\u0434\u043D\u043E\u0433\u043E \u043F\u0440\u043E\u0435\u043A\u0442\u0430 \u0432 OpenChamber. \u041E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442 \u0432 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u0438 \u0438 \u043F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 /project.");
-  return reply(chatId, intro, { reply_markup: { inline_keyboard: projectButtons(projectChoices) } });
+var statusCache = /* @__PURE__ */ new Map();
+async function statusOf(sid) {
+  const c = statusCache.get(sid);
+  if (c && Date.now() - c.at < 3e3) return c.status;
+  let st = "idle";
+  try {
+    st = (await host.sessions.status(sid)).status;
+  } catch {
+    st = "idle";
+  }
+  statusCache.set(sid, { at: Date.now(), status: st });
+  return st;
 }
+async function busyHelpers(sid) {
+  try {
+    const kids = listOf(await ocGet("/api/session/active")).map(normSession).filter((x) => x && x.parentId === sid);
+    const out = [];
+    for (const kid of kids) if (await statusOf(kid.id) !== "idle") out.push(kid);
+    return out;
+  } catch {
+    return [];
+  }
+}
+var ago = (ms) => {
+  if (!ms || ms < 1e12) return "";
+  const m = Math.max(0, Math.round((Date.now() - ms) / 6e4));
+  if (m < 1) return "\u0442\u043E\u043B\u044C\u043A\u043E \u0447\u0442\u043E";
+  if (m < 60) return `${m} \u043C\u0438\u043D \u043D\u0430\u0437\u0430\u0434`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} \u0447 \u043D\u0430\u0437\u0430\u0434`;
+  return `${Math.round(h / 24)} \u0434 \u043D\u0430\u0437\u0430\u0434`;
+};
+var cut = (s, n) => String(s).length > n ? String(s).slice(0, n - 1) + "\u2026" : String(s);
+var helpersLine = (list) => list.length ? `\u{1F465} \u041F\u043E\u043C\u043E\u0449\u043D\u0438\u043A\u0438: ${[...new Set(list.map((x) => `${ROLE_ICON[x.agent] || "\u{1F916}"} ${ROLE[x.agent] || x.agent || "\u043F\u043E\u043C\u043E\u0449\u043D\u0438\u043A"}`))].join(", ")}` : "";
 async function currentTarget() {
   await loadWorktrees();
   if (state.target) {
@@ -557,6 +593,383 @@ async function currentTarget() {
   }
   if (!state.project) return null;
   return leadSession(state.project);
+}
+var openAsks = () => {
+  for (const [id, a] of asks) if (a.at && Date.now() - a.at > 24 * 3600 * 1e3) asks.delete(id);
+  return [...asks.entries()].filter(([, a]) => a.kind);
+};
+async function screenHome() {
+  if (!state.project) {
+    return {
+      text: "\u{1F3E0} <b>\u0413\u043B\u0430\u0432\u043D\u043E\u0435 \u043C\u0435\u043D\u044E</b>\n\n\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442 \u2014 \u0434\u0430\u043B\u044C\u0448\u0435 \u0432\u0441\u0451 \u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0438\u0434\u0451\u0442 \u0441 \u0435\u0433\u043E \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u0435\u043C.",
+      rows: [[{ text: "\u{1F4C1} \u0412\u044B\u0431\u0440\u0430\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442", callback_data: "nav:proj" }], [{ text: "\u2754 \u041A\u0430\u043A \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F", callback_data: "nav:help" }]]
+    };
+  }
+  const t = await currentTarget();
+  const lines = ["\u{1F3E0} <b>\u0413\u043B\u0430\u0432\u043D\u043E\u0435 \u043C\u0435\u043D\u044E</b>", "", `\u{1F4C1} \u041F\u0440\u043E\u0435\u043A\u0442: <b>${esc(state.project.name)}</b>`];
+  const rows = [];
+  let st = null;
+  if (t) {
+    st = await statusOf(t.id);
+    const helpers = await busyHelpers(t.id);
+    lines.push(`\u{1F4AC} \u041F\u0438\u0448\u0443: <b>${esc(roleTitle(t))}</b>`);
+    lines.push(`${STATUS_RU[st] || st}${helpers.length && st === "idle" ? " \xB7 \u0436\u0434\u0451\u0442 \u043F\u043E\u043C\u043E\u0449\u043D\u0438\u043A\u043E\u0432" : ""}`);
+    if (helpers.length) lines.push(helpersLine(helpers));
+  } else {
+    lines.push("\u{1F4AC} \u0417\u0430\u0434\u0430\u0447 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435, \u0438 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044C \u043D\u0430\u0447\u043D\u0451\u0442 \u043D\u043E\u0432\u0443\u044E.");
+  }
+  const pending = openAsks();
+  if (pending.length) lines.push("", `\u2757 \u0416\u0434\u0443\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430: <b>${pending.length}</b>`);
+  lines.push("", "<i>\u0427\u0442\u043E\u0431\u044B \u043D\u0430\u043F\u0438\u0441\u0430\u0442\u044C \u2014 \u043F\u0440\u043E\u0441\u0442\u043E \u043E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435.</i>");
+  if (pending.length) rows.push([{ text: `\u2757 \u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C \u043D\u0430 \u0432\u043E\u043F\u0440\u043E\u0441\u044B (${pending.length})`, callback_data: "nav:asks" }]);
+  rows.push([{ text: "\u{1F4CB} \u0417\u0430\u0434\u0430\u0447\u0438 \xB7 \u043A\u043E\u043C\u0443 \u043F\u0438\u0448\u0443", callback_data: "nav:tasks" }, { text: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430", callback_data: "act:new" }]);
+  if (t && st === "busy") rows.push([{ text: "\u23F9 \u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C", callback_data: `act:stop:${k(t.id)}` }]);
+  rows.push([{ text: "\u{1F4C1} \u0421\u043C\u0435\u043D\u0438\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442", callback_data: "nav:proj" }, { text: "\u{1F504} \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C", callback_data: "nav:home" }]);
+  return { text: lines.join("\n"), rows };
+}
+var projectChoices = [];
+async function screenProjects() {
+  projectChoices = await projects();
+  if (!projectChoices.length) return { text: "\u041D\u0435 \u0432\u0438\u0436\u0443 \u043F\u0440\u043E\u0435\u043A\u0442\u043E\u0432. \u041E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442 \u0432 OpenChamber \u0438 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C\xBB.", rows: [[{ text: "\u{1F504} \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C", callback_data: "nav:proj" }]] };
+  const rows = projectChoices.slice(0, 12).map((p, i) => [{ text: `${state.project && sameDir(state.project.directory, p.directory) ? "\u2705" : "\u{1F4C1}"} ${p.name}${p.updated ? ` \xB7 ${ago(p.updated)}` : ""}`, callback_data: `proj:${i}` }]);
+  if (state.project) rows.push([{ text: "\u2B05 \u041D\u0430\u0437\u0430\u0434", callback_data: "nav:home" }]);
+  return { text: "\u{1F4C1} <b>\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442</b>\n\n\u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u044F \u0431\u0443\u0434\u0443\u0442 \u0443\u0445\u043E\u0434\u0438\u0442\u044C \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E \u044D\u0442\u043E\u0433\u043E \u043F\u0440\u043E\u0435\u043A\u0442\u0430.", rows };
+}
+async function screenTasks() {
+  if (!state.project) return screenProjects();
+  await loadWorktrees();
+  const all = (await recentSessions()).filter((s) => !s.parentId && inProject(s, state.project)).slice(0, 10);
+  const cur = await currentTarget();
+  const rows = [];
+  const lines = [`\u{1F4CB} <b>\u0417\u0430\u0434\u0430\u0447\u0438</b> \xB7 ${esc(state.project.name)}`, ""];
+  if (!all.length) lines.push("\u0417\u0430\u0434\u0430\u0447 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442.");
+  for (const s of all) {
+    const st = await statusOf(s.id);
+    const mark = cur && cur.id === s.id ? "\u{1F449} " : "";
+    lines.push(`${mark}${STATUS_ICON[st] || "\u2022"} <b>${esc(cut(s.title, 40))}</b>${ago(s.updated) ? ` \xB7 ${ago(s.updated)}` : ""}`);
+    rows.push([{ text: `${cur && cur.id === s.id ? "\u{1F449}" : STATUS_ICON[st] || "\u2022"} ${cut(s.title, 45)}`, callback_data: `task:${k(s.id)}` }]);
+  }
+  lines.push("", "<i>\u2699\uFE0F \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442 \xB7 \u2615 \u0441\u0432\u043E\u0431\u043E\u0434\u043D\u0430 \xB7 \u2753 \u0436\u0434\u0451\u0442 \u043E\u0442\u0432\u0435\u0442\u0430 \xB7 \u{1F449} \u0441\u044E\u0434\u0430 \u0441\u0435\u0439\u0447\u0430\u0441 \u043F\u0438\u0448\u0443</i>");
+  rows.push([{ text: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430", callback_data: "act:new" }, { text: "\u2B05 \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]);
+  return { text: lines.join("\n"), rows };
+}
+async function screenTask(sid) {
+  const s = await sessionInfo(sid);
+  if (!s) return { text: "\u0417\u0430\u0434\u0430\u0447\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430.", rows: [[{ text: "\u2B05 \u0417\u0430\u0434\u0430\u0447\u0438", callback_data: "nav:tasks" }]] };
+  const st = await statusOf(sid);
+  const helpers = await busyHelpers(sid);
+  const cur = await currentTarget();
+  const isCur = cur && cur.id === sid;
+  let last = null;
+  try {
+    last = await lastReplyText(sid);
+  } catch {
+  }
+  const lines = [
+    `${ROLE_ICON[s.agent] || "\u{1F4AC}"} <b>${esc(s.title)}</b>`,
+    `<i>\u{1F4C1} ${esc(projectName(sessionDir(s)) || "")}${ago(s.updated) ? ` \xB7 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E ${ago(s.updated)}` : ""}</i>`,
+    "",
+    `${STATUS_RU[st] || st}${helpers.length && st === "idle" ? " \xB7 \u0436\u0434\u0451\u0442 \u043F\u043E\u043C\u043E\u0449\u043D\u0438\u043A\u043E\u0432" : ""}`
+  ];
+  if (helpers.length) lines.push(helpersLine(helpers));
+  if (isCur) lines.push("\u{1F449} \u0421\u0435\u0439\u0447\u0430\u0441 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u044F \u0443\u0445\u043E\u0434\u044F\u0442 \u0441\u044E\u0434\u0430");
+  if (last) lines.push("", "<b>\u041F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043E\u0442\u0432\u0435\u0442:</b>", `<blockquote>${esc(cut(last.text.replace(/\n{2,}/g, "\n"), 500))}</blockquote>`);
+  const key = k(sid);
+  const rows = [];
+  if (!isCur) rows.push([{ text: "\u{1F4AC} \u041F\u0438\u0441\u0430\u0442\u044C \u0441\u044E\u0434\u0430", callback_data: `act:target:${key}` }]);
+  if (last && last.text.length > 500) rows.push([{ text: "\u{1F4DC} \u041F\u043E\u043A\u0430\u0437\u0430\u0442\u044C \u043E\u0442\u0432\u0435\u0442 \u043F\u043E\u043B\u043D\u043E\u0441\u0442\u044C\u044E", callback_data: `act:full:${key}` }]);
+  const ctl = [];
+  if (st === "busy") ctl.push({ text: "\u23F9 \u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C", callback_data: `act:stop:${key}` });
+  ctl.push({ text: "\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C", callback_data: `act:retry:${key}` });
+  rows.push(ctl);
+  rows.push([{ text: "\u2B05 \u0417\u0430\u0434\u0430\u0447\u0438", callback_data: "nav:tasks" }, { text: "\u{1F3E0} \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]);
+  return { text: lines.join("\n"), rows };
+}
+function screenAsks() {
+  const list = openAsks();
+  if (!list.length) return { text: "\u2705 \u0421\u0435\u0439\u0447\u0430\u0441 \u043D\u0438\u043A\u0442\u043E \u043D\u0435 \u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430.", rows: [[{ text: "\u2B05 \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]] };
+  const rows = list.slice(0, 10).map(([id, a]) => [{ text: `${a.kind === "perm" ? "\u{1F510}" : a.kind === "retry" ? "\u274C" : "\u2753"} ${cut(a.title || "\u0417\u0430\u043F\u0440\u043E\u0441", 50)}`, callback_data: `ask:${id}` }]);
+  rows.push([{ text: "\u2B05 \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]);
+  return { text: "\u2757 <b>\u0416\u0434\u0443\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430</b>\n\n\u041D\u0430\u0436\u043C\u0438\u0442\u0435, \u0447\u0442\u043E\u0431\u044B \u043E\u0442\u0432\u0435\u0442\u0438\u0442\u044C.", rows };
+}
+var screenHelp = () => ({ text: HELP, rows: [[{ text: "\u2B05 \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]] });
+async function show(chatId, screen, editId) {
+  const markup = { inline_keyboard: screen.rows };
+  if (editId) {
+    try {
+      await tg("editMessageText", { chat_id: chatId, message_id: editId, text: screen.text, parse_mode: "HTML", link_preview_options: { is_disabled: true }, reply_markup: markup });
+      return editId;
+    } catch (e) {
+      if (/not modified/i.test(String(e.message))) return editId;
+    }
+  }
+  if (state.menuMsgId && state.menuMsgId !== editId) {
+    tg("editMessageReplyMarkup", { chat_id: chatId, message_id: state.menuMsgId, reply_markup: { inline_keyboard: [] } }).catch(() => {
+    });
+  }
+  const m = await reply(chatId, screen.text, { reply_markup: markup });
+  state.menuMsgId = m.message_id;
+  save();
+  return m.message_id;
+}
+async function sendToAgent(chatId, sessionId, text) {
+  try {
+    await watch(sessionId);
+    await host.sessions.send(sessionId, text);
+    statusCache.delete(sessionId);
+    const s = await sessionInfo(sessionId);
+    await reply(chatId, `\u{1F4E8} \u041E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u043E \u2192 <b>${esc(roleTitle(s))}</b>
+<i>\u041E\u0442\u0432\u0435\u0442 \u043F\u0440\u0438\u0434\u0451\u0442 \u0441\u044E\u0434\u0430.</i>`, {
+      reply_markup: { inline_keyboard: [[{ text: "\u{1F3E0} \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]] }
+    });
+  } catch (e) {
+    await reply(chatId, `\u26A0\uFE0F \u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C: ${esc(e.message)}`);
+  }
+}
+async function startNew(chatId, text) {
+  if (!state.project) return show(chatId, await screenProjects());
+  try {
+    const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
+    state.target = r.sessionId;
+    void watch(r.sessionId);
+    save();
+    await reply(chatId, `\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 \u0432 <b>${esc(state.project.name)}</b> \u043D\u0430\u0447\u0430\u0442\u0430.
+\u{1F4AC} \u0414\u0430\u043B\u044C\u0448\u0435 \u043F\u0438\u0448\u0443 \u0441\u044E\u0434\u0430. \u041E\u0442\u0432\u0435\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F \u043F\u0440\u0438\u0434\u0451\u0442 \u0432 \u044D\u0442\u043E\u0442 \u0447\u0430\u0442.`, {
+      reply_markup: { inline_keyboard: [[{ text: "\u{1F3E0} \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]] }
+    });
+  } catch (e) {
+    await reply(chatId, `\u26A0\uFE0F \u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043D\u0430\u0447\u0430\u0442\u044C \u0437\u0430\u0434\u0430\u0447\u0443: ${esc(e.message)}`);
+  }
+}
+function projectName(dir) {
+  if (!dir) return "";
+  const p = (state.ocProjects || []).find((x) => underDir(dir, x.directory));
+  return p ? p.name : baseName(dir);
+}
+function whereHtml(s, proj) {
+  const icon = s.agent && ROLE_ICON[s.agent] || "\u{1F916}";
+  const role = s.agent ? ROLE[s.agent] || s.agent : "\u0410\u0433\u0435\u043D\u0442";
+  return `${icon} <b>${esc(role)}</b> \xB7 ${esc(s.title)}${proj ? `
+<i>\u{1F4C1} ${esc(proj)}</i>` : ""}`;
+}
+var ROLE_ICON = { lead: "\u{1F9D1}\u200D\u{1F4BC}", developer: "\u{1F468}\u200D\u{1F4BB}", reviewer: "\u{1F50D}", integrator: "\u{1F9E9}", tester: "\u{1F9EA}", explore: "\u{1F5FA}", general: "\u{1F916}" };
+function roleTitle(s) {
+  if (!s) return "\u0441\u0435\u0441\u0441\u0438\u044F";
+  const role = s.agent ? ROLE[s.agent] || s.agent : "";
+  return role ? `${role} \xB7 ${s.title}` : s.title;
+}
+async function onCommand(chatId, cmd, arg) {
+  switch (cmd) {
+    case "start":
+    case "menu":
+      return show(chatId, await screenHome());
+    case "help":
+      return show(chatId, screenHelp());
+    case "project":
+    case "projects":
+      return show(chatId, await screenProjects());
+    case "tasks":
+    case "sessions":
+      return show(chatId, await screenTasks());
+    case "new":
+      if (arg) return startNew(chatId, arg);
+      return askNewTask(chatId);
+    case "status":
+      return show(chatId, await screenHome());
+    case "stop": {
+      const t = await currentTarget();
+      if (!t) return reply(chatId, "\u041E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0442\u044C \u043D\u0435\u0447\u0435\u0433\u043E.");
+      return stopTask(chatId, t.id);
+    }
+    case "cancel":
+      state.pending = null;
+      save();
+      return show(chatId, await screenHome());
+    default:
+      return show(chatId, await screenHome());
+  }
+}
+async function askNewTask(chatId, editId) {
+  if (!state.project) return show(chatId, await screenProjects(), editId);
+  state.pending = { kind: "new" };
+  save();
+  return show(
+    chatId,
+    {
+      text: `\u{1F195} <b>\u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430</b> \xB7 ${esc(state.project.name)}
+
+\u041D\u0430\u043F\u0438\u0448\u0438\u0442\u0435, \u0447\u0442\u043E \u043D\u0443\u0436\u043D\u043E \u0441\u0434\u0435\u043B\u0430\u0442\u044C \u2014 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u043C \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435\u043C. \u0417\u0430\u0434\u0430\u0447\u0443 \u043F\u043E\u043B\u0443\u0447\u0438\u0442 \u043D\u043E\u0432\u044B\u0439 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044C.`,
+      rows: [[{ text: "\u2716 \u041E\u0442\u043C\u0435\u043D\u0430", callback_data: "act:cancel" }]]
+    },
+    editId
+  );
+}
+async function stopTask(chatId, sid) {
+  try {
+    const r = await host.sessions.stop(sid);
+    statusCache.delete(sid);
+    return reply(chatId, r.stopped ? "\u23F9 \u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u043B." : "\u0421\u0435\u0439\u0447\u0430\u0441 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0432\u044B\u043F\u043E\u043B\u043D\u044F\u043B\u043E\u0441\u044C.");
+  } catch (e) {
+    return reply(chatId, `\u26A0\uFE0F \u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C: ${esc(e.message)}`);
+  }
+}
+async function onText(chatId, msg) {
+  const text = String(msg.text || "").trim();
+  if (!text) return;
+  if (KEY_CMD[text]) return onCommand(chatId, KEY_CMD[text], "");
+  if (text.startsWith("/")) {
+    const [c, ...rest] = text.slice(1).split(/\s+/);
+    return onCommand(chatId, c.split("@")[0].toLowerCase(), rest.join(" ").trim());
+  }
+  if (state.pending && state.pending.kind === "form") return formText(chatId, text);
+  if (state.pending && state.pending.kind === "new") {
+    state.pending = null;
+    save();
+    return startNew(chatId, text);
+  }
+  const replyTo = msg.reply_to_message && state.msgSession[msg.reply_to_message.message_id];
+  if (replyTo) return sendToAgent(chatId, replyTo, text);
+  if (!state.project) return show(chatId, await screenProjects());
+  const t = await currentTarget();
+  if (!t) return startNew(chatId, text);
+  return sendToAgent(chatId, t.id, text);
+}
+var asks = /* @__PURE__ */ new Map();
+var askId = () => import_node_crypto.default.randomBytes(4).toString("hex");
+async function onCallback(q) {
+  const chatId = q.message && q.message.chat.id;
+  const msgId = q.message && q.message.message_id;
+  const data = String(q.data || "");
+  const done = (text) => tg("answerCallbackQuery", { callback_query_id: q.id, text: text || void 0 }).catch(() => {
+  });
+  const clearButtons = (note) => tg("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }).then(() => note ? reply(chatId, note) : null).catch(() => {
+  });
+  try {
+    const [kind, a, b] = data.split(":");
+    if (kind === "nav") {
+      await done();
+      const screen = a === "home" ? await screenHome() : a === "proj" ? await screenProjects() : a === "tasks" ? await screenTasks() : a === "asks" ? screenAsks() : screenHelp();
+      return show(chatId, screen, msgId);
+    }
+    if (kind === "proj") {
+      const p = projectChoices[Number(a)];
+      if (!p) return done("\u0421\u043F\u0438\u0441\u043E\u043A \u0443\u0441\u0442\u0430\u0440\u0435\u043B");
+      state.project = p;
+      state.target = null;
+      save();
+      await done(p.name);
+      return show(chatId, await screenHome(), msgId);
+    }
+    if (kind === "task") {
+      await done();
+      return show(chatId, await screenTask(sidOf.get(a)), msgId);
+    }
+    if (kind === "act") {
+      const sid = b ? sidOf.get(b) : null;
+      if (a === "new") {
+        await done();
+        return askNewTask(chatId, msgId);
+      }
+      if (a === "cancel") {
+        state.pending = null;
+        save();
+        await done("\u041E\u0442\u043C\u0435\u043D\u0435\u043D\u043E");
+        return show(chatId, await screenHome(), msgId);
+      }
+      if (!sid) return done("\u0421\u043F\u0438\u0441\u043E\u043A \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u043C\u0435\u043D\u044E \u0437\u0430\u043D\u043E\u0432\u043E");
+      if (a === "target") {
+        state.target = sid;
+        save();
+        await done("\u0422\u0435\u043F\u0435\u0440\u044C \u043F\u0438\u0448\u0443 \u0441\u044E\u0434\u0430");
+        return show(chatId, await screenHome(), msgId);
+      }
+      if (a === "reply") {
+        state.target = sid;
+        save();
+        const s = await sessionInfo(sid);
+        await done("\u041F\u0438\u0448\u0438\u0442\u0435");
+        return reply(chatId, `\u{1F4AC} \u041F\u0438\u0448\u0438\u0442\u0435 \u2014 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0443\u0439\u0434\u0451\u0442 \u0432 <b>${esc(roleTitle(s))}</b>.`, {
+          reply_markup: { force_reply: true, input_field_placeholder: `\u041E\u0442\u0432\u0435\u0442: ${cut(s && s.title || "", 40)}` }
+        });
+      }
+      if (a === "stop") {
+        await done();
+        await stopTask(chatId, sid);
+        return show(chatId, await screenTask(sid), msgId);
+      }
+      if (a === "retry") {
+        await host.sessions.retry(sid);
+        await done("\u041F\u043E\u0432\u0442\u043E\u0440\u044F\u044E");
+        return reply(chatId, "\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043B \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u0437\u0430\u043F\u0440\u043E\u0441.");
+      }
+      if (a === "full") {
+        await done();
+        const r = await lastReplyText(sid);
+        const s = await sessionInfo(sid);
+        if (r) await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid, buttons: replyButtons(sid) });
+        return;
+      }
+      return done();
+    }
+    if (kind === "ask") {
+      const ask2 = asks.get(a);
+      await done();
+      if (!ask2) return show(chatId, screenAsks(), msgId);
+      return resendAsk(a, ask2);
+    }
+    const ask = asks.get(a);
+    if (!ask) {
+      await done("\u0423\u0436\u0435 \u043D\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u043E");
+      return clearButtons();
+    }
+    if (kind === "perm") {
+      const decision = b === "y" ? "allow" : "deny";
+      await host.sessions.answerPermission(ask.sessionId, ask.requestId, { decision });
+      asks.delete(a);
+      await done(decision === "allow" ? "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u043E" : "\u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E");
+      return clearButtons(decision === "allow" ? "\u2705 \u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u043E" : "\u{1F6AB} \u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E");
+    }
+    if (kind === "retry") {
+      await host.sessions.retry(ask.sessionId);
+      asks.delete(a);
+      await done("\u041F\u043E\u0432\u0442\u043E\u0440\u044F\u044E");
+      return clearButtons("\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043B \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u0437\u0430\u043F\u0440\u043E\u0441");
+    }
+    if (kind === "opt") return formChoice(chatId, q, ask, a, b);
+    return done();
+  } catch (e) {
+    const gone = /404|not found|settled/i.test(String(e.message));
+    await done(gone ? "\u0423\u0436\u0435 \u043E\u0442\u0432\u0435\u0447\u0435\u043D\u043E \u0432 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u0438" : "\u041E\u0448\u0438\u0431\u043A\u0430");
+    if (gone) {
+      const [, id] = data.split(":");
+      asks.delete(id);
+      return clearButtons("\u042D\u0442\u043E\u0442 \u0437\u0430\u043F\u0440\u043E\u0441 \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442 \u0432 OpenChamber.");
+    }
+    return reply(chatId, `\u26A0\uFE0F \u041E\u0448\u0438\u0431\u043A\u0430: ${esc(e.message)}`);
+  }
+}
+var replyButtons = (sid) => [[{ text: "\u{1F4AC} \u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C", callback_data: `act:reply:${k(sid)}` }, { text: "\u{1F3E0} \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]];
+async function resendAsk(id, a) {
+  if (a.kind === "perm") {
+    return sendOwner({
+      html: a.html,
+      body: a.body,
+      buttons: [[{ text: "\u2705 \u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C", callback_data: `perm:${id}:y` }, { text: "\u{1F6AB} \u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C", callback_data: `perm:${id}:n` }]],
+      sessionId: a.sessionId
+    });
+  }
+  if (a.kind === "retry") {
+    return sendOwner({ html: a.html, body: a.body, buttons: [[{ text: "\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C", callback_data: `retry:${id}` }]], sessionId: a.sessionId });
+  }
+  if (a.kind === "form") {
+    if (!state.pending || state.pending.formId !== a.formId) {
+      state.pending = { kind: "form", sessionId: a.sessionId, formId: a.formId, fields: a.fields, i: 0, values: {} };
+      save();
+    }
+    await sendOwner({ html: a.html, body: "", sessionId: a.sessionId });
+    return askField(state.ownerId);
+  }
+  return null;
 }
 var watches = /* @__PURE__ */ new Map();
 var WATCH_MS = 6 * 60 * 60 * 1e3;
@@ -568,7 +981,7 @@ function markDelivered(sid, text) {
   state.delivered = state.delivered || {};
   const list = state.delivered[sid] = (state.delivered[sid] || []).concat(hashText(text)).slice(-30);
   const sids = Object.keys(state.delivered);
-  if (sids.length > 200) for (const k of sids.slice(0, sids.length - 200)) delete state.delivered[k];
+  if (sids.length > 200) for (const k2 of sids.slice(0, sids.length - 200)) delete state.delivered[k2];
   save();
   return list;
 }
@@ -643,218 +1056,13 @@ async function watchTick() {
       w.baseline = hashText(r.text);
       markDelivered(sid, r.text);
       const s = await sessionInfo(sid) || { id: sid, title: "\u0421\u0435\u0441\u0441\u0438\u044F", agent: null };
-      await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid });
+      await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid, buttons: replyButtons(sid) });
     } catch (e) {
       if (/404|not found/i.test(String(e.message))) watches.delete(sid);
     }
   }
 }
 setInterval(() => void watchTick().catch((e) => log("\u043D\u0430\u0431\u043B\u044E\u0434\u0435\u043D\u0438\u0435", e)), 4e3);
-async function sendToAgent(chatId, sessionId, text) {
-  try {
-    await watch(sessionId);
-    await host.sessions.send(sessionId, text);
-    const s = await sessionInfo(sessionId);
-    await reply(chatId, `\u{1F4E8} <i>${esc(roleTitle(s))}</i> \u2014 \u043F\u043E\u043B\u0443\u0447\u0438\u043B, \u043E\u0442\u0432\u0435\u0442 \u043F\u0440\u0438\u0448\u043B\u044E \u0441\u044E\u0434\u0430`);
-  } catch (e) {
-    await reply(chatId, `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C: ${esc(e.message)}`);
-  }
-}
-async function startNew(chatId, text) {
-  if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:");
-  try {
-    const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
-    state.target = r.sessionId;
-    void watch(r.sessionId);
-    save();
-    await reply(chatId, `\u{1F195} \u041D\u0430\u0447\u0430\u043B \u043D\u043E\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u0432 <b>${esc(state.project.name)}</b>. \u041E\u0442\u0432\u0435\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F \u043F\u0440\u0438\u0448\u043B\u044E \u0441\u044E\u0434\u0430.`);
-  } catch (e) {
-    await reply(chatId, `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043D\u0430\u0447\u0430\u0442\u044C \u0437\u0430\u0434\u0430\u0447\u0443: ${esc(e.message)}`);
-  }
-}
-function projectName(dir) {
-  if (!dir) return "";
-  const p = (state.ocProjects || []).find((x) => underDir(dir, x.directory));
-  return p ? p.name : baseName(dir);
-}
-function whereHtml(s, proj) {
-  const icon = s.agent && ROLE_ICON[s.agent] || "\u{1F916}";
-  const role = s.agent ? ROLE[s.agent] || s.agent : "\u0410\u0433\u0435\u043D\u0442";
-  return `${icon} <b>${esc(role)}</b> \xB7 ${esc(s.title)}${proj ? `
-<i>\u{1F4C1} ${esc(proj)}</i>` : ""}`;
-}
-var ROLE_ICON = { lead: "\u{1F9D1}\u200D\u{1F4BC}", developer: "\u{1F468}\u200D\u{1F4BB}", reviewer: "\u{1F50D}", integrator: "\u{1F9E9}", tester: "\u{1F9EA}", explore: "\u{1F5FA}", general: "\u{1F916}" };
-function roleTitle(s) {
-  if (!s) return "\u0441\u0435\u0441\u0441\u0438\u044F";
-  const role = s.agent ? ROLE[s.agent] || s.agent : "";
-  return role ? `${role} \xB7 ${s.title}` : s.title;
-}
-async function onCommand(chatId, cmd, arg) {
-  switch (cmd) {
-    case "start":
-    case "help":
-      if (!state.project) {
-        await reply(chatId, HELP);
-        return askProject(chatId);
-      }
-      return reply(chatId, `${HELP}
-
-\u0422\u0435\u043A\u0443\u0449\u0438\u0439 \u043F\u0440\u043E\u0435\u043A\u0442: <b>${esc(state.project.name)}</b>`);
-    case "project":
-    case "projects":
-      return askProject(chatId);
-    case "new":
-      if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:");
-      if (arg) return startNew(chatId, arg);
-      state.pending = { kind: "new" };
-      save();
-      return reply(chatId, `\u041D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443 \u0434\u043B\u044F \u043D\u043E\u0432\u043E\u0433\u043E \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F \u0432 <b>${esc(state.project.name)}</b>:`, {
-        reply_markup: { force_reply: true, input_field_placeholder: "\u0427\u0442\u043E \u043D\u0443\u0436\u043D\u043E \u0441\u0434\u0435\u043B\u0430\u0442\u044C?" }
-      });
-    case "sessions": {
-      if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:");
-      await loadWorktrees();
-      const all = (await recentSessions()).filter((s) => !s.parentId && inProject(s, state.project)).slice(0, 10);
-      sessionChoices = all;
-      if (!all.length) return reply(chatId, "\u0412 \u044D\u0442\u043E\u043C \u043F\u0440\u043E\u0435\u043A\u0442\u0435 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u0441\u0435\u0441\u0441\u0438\u0439. \u041D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443 \u2014 \u043D\u0430\u0447\u043D\u0443 \u043D\u043E\u0432\u0443\u044E.");
-      const cur = await currentTarget();
-      return reply(chatId, `\u0421\u0435\u0441\u0441\u0438\u0438 <b>${esc(state.project.name)}</b> \u2014 \u043A\u043E\u043C\u0443 \u043F\u0438\u0441\u0430\u0442\u044C:`, {
-        reply_markup: {
-          inline_keyboard: all.map((s, i) => [{ text: `${cur && cur.id === s.id ? "\u2705" : s.agent && ROLE_ICON[s.agent] || "\u{1F4AC}"} ${s.title}`.slice(0, 60), callback_data: `s:${i}` }])
-        }
-      });
-    }
-    case "status": {
-      if (!state.project) return reply(chatId, "\u041F\u0440\u043E\u0435\u043A\u0442 \u043D\u0435 \u0432\u044B\u0431\u0440\u0430\u043D. /project");
-      const t = await currentTarget();
-      if (!t) return reply(chatId, `\u041F\u0440\u043E\u0435\u043A\u0442 <b>${esc(state.project.name)}</b>. \u0421\u0435\u0441\u0441\u0438\u0439 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443.`);
-      let st = "";
-      try {
-        st = (await host.sessions.status(t.id)).status;
-      } catch {
-        st = "\u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E";
-      }
-      let ru = { idle: "\u2615 \u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D", busy: "\u2699\uFE0F \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442", waiting: "\u2753 \u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430" }[st] || st;
-      if (st === "idle") {
-        try {
-          const kids = listOf(await ocGet("/api/session/active")).map(normSession).filter((x) => x && x.parentId === t.id);
-          if (kids.length) ru = `\u23F3 \u0436\u0434\u0451\u0442 \u043F\u043E\u043C\u043E\u0449\u043D\u0438\u043A\u043E\u0432: ${[...new Set(kids.map((k) => ROLE[k.agent] || k.agent || "\u043F\u043E\u043C\u043E\u0449\u043D\u0438\u043A"))].join(", ")}`;
-        } catch {
-        }
-      }
-      return reply(chatId, `\u{1F4C1} <b>${esc(state.project.name)}</b>
-${t.agent && ROLE_ICON[t.agent] || "\u{1F4AC}"} ${esc(roleTitle(t))}
-
-${ru}`, { reply_markup: MENU });
-    }
-    case "stop": {
-      const t = await currentTarget();
-      if (!t) return reply(chatId, "\u041E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0442\u044C \u043D\u0435\u0447\u0435\u0433\u043E.");
-      try {
-        const r = await host.sessions.stop(t.id);
-        return reply(chatId, r.stopped ? "\u23F9 \u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u043B." : "\u0421\u0435\u0439\u0447\u0430\u0441 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0432\u044B\u043F\u043E\u043B\u043D\u044F\u043B\u043E\u0441\u044C.");
-      } catch (e) {
-        return reply(chatId, `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C: ${esc(e.message)}`);
-      }
-    }
-    case "cancel":
-      if (!state.pending) return reply(chatId, "\u041E\u0442\u043C\u0435\u043D\u044F\u0442\u044C \u043D\u0435\u0447\u0435\u0433\u043E.");
-      state.pending = null;
-      save();
-      return reply(chatId, "\u041E\u0442\u043C\u0435\u043D\u0435\u043D\u043E. \u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u044F \u0441\u043D\u043E\u0432\u0430 \u0443\u0445\u043E\u0434\u044F\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E.");
-    default:
-      return reply(chatId, "\u041D\u0435 \u0437\u043D\u0430\u044E \u0442\u0430\u043A\u043E\u0439 \u043A\u043E\u043C\u0430\u043D\u0434\u044B. /help");
-  }
-}
-async function onText(chatId, msg) {
-  const text = String(msg.text || "").trim();
-  if (!text) return;
-  if (MENU_CMD[text]) return onCommand(chatId, MENU_CMD[text], "");
-  if (text.startsWith("/")) {
-    const [c, ...rest] = text.slice(1).split(/\s+/);
-    return onCommand(chatId, c.split("@")[0].toLowerCase(), rest.join(" ").trim());
-  }
-  if (state.pending && state.pending.kind === "form") return formText(chatId, text);
-  if (state.pending && state.pending.kind === "new") {
-    state.pending = null;
-    save();
-    return startNew(chatId, text);
-  }
-  const replyTo = msg.reply_to_message && state.msgSession[msg.reply_to_message.message_id];
-  if (replyTo) return sendToAgent(chatId, replyTo, text);
-  if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442, \u043F\u043E\u0442\u043E\u043C \u043F\u0438\u0448\u0438\u0442\u0435 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E:");
-  const t = await currentTarget();
-  if (!t) return startNew(chatId, text);
-  return sendToAgent(chatId, t.id, text);
-}
-var asks = /* @__PURE__ */ new Map();
-var askId = () => import_node_crypto.default.randomBytes(4).toString("hex");
-async function onCallback(q) {
-  const chatId = q.message && q.message.chat.id;
-  const data = String(q.data || "");
-  const done = (text) => tg("answerCallbackQuery", { callback_query_id: q.id, text: text || void 0 }).catch(() => {
-  });
-  const clearButtons = (note) => tg("editMessageReplyMarkup", { chat_id: chatId, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).then(() => note ? reply(chatId, note) : null).catch(() => {
-  });
-  try {
-    const [kind, a, b] = data.split(":");
-    if (kind === "p") {
-      const p = projectChoices[Number(a)];
-      if (!p) return done("\u0421\u043F\u0438\u0441\u043E\u043A \u0443\u0441\u0442\u0430\u0440\u0435\u043B, \u043D\u0430\u0431\u0435\u0440\u0438\u0442\u0435 /project");
-      state.project = p;
-      state.target = null;
-      save();
-      await done(p.name);
-      await clearButtons();
-      const lead = await leadSession(p);
-      return reply(
-        chatId,
-        `\u{1F4C1} <b>${esc(p.name)}</b>
-
-` + (lead ? `\u{1F9D1}\u200D\u{1F4BC} \u041F\u0438\u0448\u0443 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E: <i>${esc(lead.title)}</i>
-
-\u041F\u0440\u043E\u0441\u0442\u043E \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435. \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 \u2014 \xAB\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430\xBB.` : "\u0421\u0435\u0441\u0441\u0438\u0439 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443, \u0438 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044C \u043D\u0430\u0447\u043D\u0451\u0442 \u0440\u0430\u0431\u043E\u0442\u0443."),
-        { reply_markup: MENU }
-      );
-    }
-    if (kind === "s") {
-      const s = sessionChoices[Number(a)];
-      if (!s) return done("\u0421\u043F\u0438\u0441\u043E\u043A \u0443\u0441\u0442\u0430\u0440\u0435\u043B, \u043D\u0430\u0431\u0435\u0440\u0438\u0442\u0435 /sessions");
-      state.target = s.id;
-      save();
-      await done("\u0412\u044B\u0431\u0440\u0430\u043D\u043E");
-      await clearButtons();
-      return reply(chatId, `\u041F\u0438\u0448\u0443 \u0432: <i>${esc(roleTitle(s))}</i>`);
-    }
-    const ask = asks.get(a);
-    if (!ask) {
-      await done("\u0423\u0436\u0435 \u043D\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u043E");
-      return clearButtons();
-    }
-    if (kind === "perm") {
-      const decision = b === "y" ? "allow" : "deny";
-      await host.sessions.answerPermission(ask.sessionId, ask.requestId, { decision });
-      asks.delete(a);
-      await done(decision === "allow" ? "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u043E" : "\u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E");
-      return clearButtons(decision === "allow" ? "\u2705 \u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u043E" : "\u{1F6AB} \u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E");
-    }
-    if (kind === "retry") {
-      await host.sessions.retry(ask.sessionId);
-      asks.delete(a);
-      await done("\u041F\u043E\u0432\u0442\u043E\u0440\u044F\u044E");
-      return clearButtons("\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043B \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u0437\u0430\u043F\u0440\u043E\u0441");
-    }
-    if (kind === "opt") {
-      return formChoice(chatId, q, ask, a, b);
-    }
-    return done();
-  } catch (e) {
-    const gone = /404|not found|settled/i.test(String(e.message));
-    await done(gone ? "\u0423\u0436\u0435 \u043E\u0442\u0432\u0435\u0447\u0435\u043D\u043E \u0432 \u043F\u0440\u0438\u043B\u043E\u0436\u0435\u043D\u0438\u0438" : "\u041E\u0448\u0438\u0431\u043A\u0430");
-    if (gone) return clearButtons("\u042D\u0442\u043E\u0442 \u0437\u0430\u043F\u0440\u043E\u0441 \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442 \u0432 OpenChamber.");
-    return reply(chatId, `\u041E\u0448\u0438\u0431\u043A\u0430: ${esc(e.message)}`);
-  }
-}
 function fieldVisible(f, values) {
   return !f.when || f.when.every((c) => c.op === "eq" ? values[c.key] === c.value : values[c.key] !== c.value);
 }
@@ -929,6 +1137,7 @@ async function formText(chatId, text) {
 }
 async function finishForm(chatId) {
   const p = state.pending;
+  for (const [id, a] of asks) if (a.kind === "form" && a.formId === p.formId) asks.delete(id);
   state.pending = null;
   save();
   try {
@@ -953,16 +1162,18 @@ async function onSessionEvent(req) {
       const body = (c.reply || "").trim() || "(\u0431\u0435\u0437 \u0442\u0435\u043A\u0441\u0442\u0430)";
       if (wasDelivered(ev.session.id, body)) return;
       markDelivered(ev.session.id, body);
-      await sendOwner({ html: where, body: c.replyTruncated ? body + "\n\u2026" : body, markdown: true, sessionId: ev.session.id });
+      await sendOwner({ html: where, body: c.replyTruncated ? body + "\n\u2026" : body, markdown: true, sessionId: ev.session.id, buttons: replyButtons(ev.session.id) });
       return;
     }
     case "turn-failed": {
       const id = askId();
-      asks.set(id, { sessionId: ev.session.id });
+      const html = `\u274C ${where}
+<b>\u041E\u0448\u0438\u0431\u043A\u0430</b>`;
+      const body = c.error ? `${c.error.message || c.error.type}` : "";
+      asks.set(id, { at: Date.now(), kind: "retry", sessionId: ev.session.id, title: `\u041E\u0448\u0438\u0431\u043A\u0430: ${s.title}`, html, body });
       await sendOwner({
-        html: `\u274C ${where}
-<b>\u041E\u0448\u0438\u0431\u043A\u0430</b>`,
-        body: c.error ? `${c.error.message || c.error.type}` : "",
+        html,
+        body,
         buttons: [[{ text: "\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C", callback_data: `retry:${id}` }]],
         sessionId: ev.session.id
       });
@@ -970,11 +1181,12 @@ async function onSessionEvent(req) {
     }
     case "permission-asked": {
       const id = askId();
-      asks.set(id, { sessionId: ev.session.id, requestId: ev.permission && ev.permission.requestId });
       const detail = [c.action && `\u0414\u0435\u0439\u0441\u0442\u0432\u0438\u0435: ${c.action}`, c.resources && c.resources.length && `\u0427\u0442\u043E: ${c.resources.slice(0, 6).join(", ")}`, c.message].filter(Boolean).join("\n");
+      const html = `\u{1F510} ${where}
+<b>\u041F\u0440\u043E\u0441\u0438\u0442 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435</b>`;
+      asks.set(id, { at: Date.now(), kind: "perm", sessionId: ev.session.id, requestId: ev.permission && ev.permission.requestId, title: `${ROLE[s.agent] || "\u0410\u0433\u0435\u043D\u0442"}: ${c.action || "\u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435"}`, html, body: detail });
       await sendOwner({
-        html: `\u{1F510} ${where}
-<b>\u041F\u0440\u043E\u0441\u0438\u0442 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435</b>`,
+        html,
         body: detail,
         buttons: [[{ text: "\u2705 \u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C", callback_data: `perm:${id}:y` }, { text: "\u{1F6AB} \u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C", callback_data: `perm:${id}:n` }]],
         sessionId: ev.session.id
@@ -984,8 +1196,10 @@ async function onSessionEvent(req) {
     case "question-asked": {
       const ask = c.ask;
       if (ask && ask.kind === "form") {
-        await sendOwner({ html: `\u2753 ${where}
-<b>${esc(ask.title || "\u0410\u0433\u0435\u043D\u0442 \u0437\u0430\u0434\u0430\u0451\u0442 \u0432\u043E\u043F\u0440\u043E\u0441")}</b>`, body: "", sessionId: ev.session.id });
+        const html = `\u2753 ${where}
+<b>${esc(ask.title || "\u0410\u0433\u0435\u043D\u0442 \u0437\u0430\u0434\u0430\u0451\u0442 \u0432\u043E\u043F\u0440\u043E\u0441")}</b>`;
+        asks.set("f" + ask.id.slice(-7), { at: Date.now(), kind: "form", sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], title: ask.title || "\u0412\u043E\u043F\u0440\u043E\u0441 \u0430\u0433\u0435\u043D\u0442\u0430", html });
+        await sendOwner({ html, body: "", sessionId: ev.session.id });
         state.pending = { kind: "form", sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], i: 0, values: {} };
         save();
         return askField(state.ownerId);
@@ -993,8 +1207,9 @@ async function onSessionEvent(req) {
       await sendOwner({
         html: `\u2753 ${where}
 <b>${esc(ask && ask.title || "\u0410\u0433\u0435\u043D\u0442 \u0436\u0434\u0451\u0442 \u043E\u0442\u0432\u0435\u0442\u0430")}</b>`,
-        body: "\u041E\u0442\u0432\u0435\u0442\u044C\u0442\u0435 \u043D\u0430 \u044D\u0442\u043E \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 (\u0441\u0432\u0430\u0439\u043F \u2192 \xAB\u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB) \u2014 \u0442\u0435\u043A\u0441\u0442 \u0443\u0439\u0434\u0451\u0442 \u0430\u0433\u0435\u043D\u0442\u0443.",
-        sessionId: ev.session.id
+        body: "\u041D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u{1F4AC} \u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB \u0438 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u043E\u0442\u0432\u0435\u0442 \u2014 \u043E\u043D \u0443\u0439\u0434\u0451\u0442 \u0430\u0433\u0435\u043D\u0442\u0443.",
+        sessionId: ev.session.id,
+        buttons: replyButtons(ev.session.id)
       });
       return;
     }
@@ -1049,8 +1264,8 @@ async function handleUpdate(u) {
       });
       await host.emit("status", publicStatus()).catch(() => {
       });
-      await reply(chatId, "\u{1F517} <b>\u0413\u043E\u0442\u043E\u0432\u043E!</b> \u0411\u043E\u0442 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D \u043A \u0432\u0430\u043C \u2014 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0438\u043A\u0442\u043E \u0438\u043C \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F \u043D\u0435 \u0441\u043C\u043E\u0436\u0435\u0442.\n\n" + HELP, { reply_markup: MENU });
-      return askProject(chatId);
+      await reply(chatId, "\u{1F517} <b>\u0413\u043E\u0442\u043E\u0432\u043E!</b> \u0411\u043E\u0442 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D \u043A \u0432\u0430\u043C \u2014 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0438\u043A\u0442\u043E \u0438\u043C \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F \u043D\u0435 \u0441\u043C\u043E\u0436\u0435\u0442.\n\n" + HELP, { reply_markup: KEYBOARD });
+      return show(chatId, await screenProjects());
     }
     if (msg) await reply(chatId, "\u0427\u0442\u043E\u0431\u044B \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u0442\u044C \u0431\u043E\u0442\u0430, \u043E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 <code>/start \u041A\u041E\u0414</code> \u2014 \u043A\u043E\u0434 \u043F\u043E\u043A\u0430\u0437\u0430\u043D \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 Telegram \u0432 OpenChamber.");
     return;
@@ -1080,13 +1295,10 @@ async function connectBot() {
     });
     await tg("setMyCommands", {
       commands: [
-        { command: "project", description: "\u0412\u044B\u0431\u0440\u0430\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442" },
-        { command: "new", description: "\u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E" },
-        { command: "sessions", description: "\u041A\u043E\u043C\u0443 \u043F\u0438\u0441\u0430\u0442\u044C" },
-        { command: "status", description: "\u0427\u0442\u043E \u0441\u0435\u0439\u0447\u0430\u0441 \u043F\u0440\u043E\u0438\u0441\u0445\u043E\u0434\u0438\u0442" },
-        { command: "stop", description: "\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0440\u0430\u0431\u043E\u0442\u0443" },
-        { command: "cancel", description: "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u043E\u0442\u0432\u0435\u0442 \u043D\u0430 \u0432\u043E\u043F\u0440\u043E\u0441" },
-        { command: "help", description: "\u041F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430" }
+        { command: "menu", description: "\u{1F3E0} \u0413\u043B\u0430\u0432\u043D\u043E\u0435 \u043C\u0435\u043D\u044E" },
+        { command: "new", description: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430" },
+        { command: "tasks", description: "\u{1F4CB} \u0417\u0430\u0434\u0430\u0447\u0438 \u043F\u0440\u043E\u0435\u043A\u0442\u0430" },
+        { command: "help", description: "\u2754 \u041A\u0430\u043A \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F" }
       ]
     }).catch(() => {
     });
