@@ -92,6 +92,14 @@ async function refresh() {
 host.onServiceEvent?.((e) => {
   if (e.topic === 'status' && e.data) render(e.data);
 });
+// названия проектов — как в OpenChamber (служба их сама не видит)
+host
+  .onProjects((snap) => {
+    const list = (snap && (snap.projects || snap)) || [];
+    if (Array.isArray(list) && list.length)
+      void call('POST', '/projects', { projects: list.map((p) => ({ id: p.id, name: p.name, directory: p.directory })) }).catch(() => {});
+  })
+  .catch(() => {});
 void refresh();
 setInterval(() => {
   if (!document.querySelector('#tok:focus')) void refresh();

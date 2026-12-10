@@ -360,31 +360,62 @@ function chunks(text, max = TG_TEXT_MAX) {
     if (cut < max * 0.5) cut = rest.lastIndexOf("\n", max);
     if (cut < max * 0.5) cut = rest.lastIndexOf(" ", max);
     if (cut < max * 0.5) cut = max;
-    out.push(rest.slice(0, cut));
+    let piece = rest.slice(0, cut);
+    if ((piece.match(/```/g) || []).length % 2 === 1) {
+      const fence = piece.lastIndexOf("```");
+      if (fence > max * 0.3) cut = fence;
+      piece = rest.slice(0, cut);
+    }
+    out.push(piece);
     rest = rest.slice(cut).replace(/^\s+/, "");
   }
   if (rest) out.push(rest);
   return out.length ? out : [""];
 }
-async function sendOwner({ html = "", body = "", buttons = null, sessionId = null }) {
+async function sendOwner({ html = "", body = "", buttons = null, sessionId = null, markdown = false }) {
   if (!state.ownerId) return null;
-  const parts = chunks(body, TG_TEXT_MAX - html.length - 20);
+  const parts = chunks(body, TG_TEXT_MAX - html.length - 400);
   let lastId = null;
   for (let i = 0; i < parts.length; i++) {
     const first = i === 0;
     const last = i === parts.length - 1;
-    const text = (first && html ? html + (parts[i] ? "\n\n" : "") : "") + esc(parts[i]);
-    const msg = await tg("sendMessage", {
+    let b = markdown ? md(parts[i]) : esc(parts[i]);
+    if (markdown && parts[i].length > 900) b = `<blockquote expandable>${b}</blockquote>`;
+    const head = first && html ? html : !first ? "<i>\u2026\u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0435\u043D\u0438\u0435</i>" : "";
+    const text = head + (b ? (head ? "\n\n" : "") + b : "");
+    let msg;
+    const payload = {
       chat_id: state.ownerId,
       text: text || "\u2026",
       parse_mode: "HTML",
-      disable_web_page_preview: true,
+      link_preview_options: { is_disabled: true },
       ...last && buttons ? { reply_markup: { inline_keyboard: buttons } } : {}
-    });
+    };
+    try {
+      msg = await tg("sendMessage", payload);
+    } catch (e) {
+      if (!/parse|entities|tag/i.test(String(e.message))) throw e;
+      msg = await tg("sendMessage", { ...payload, text: (first && html ? html + "\n\n" : "") + esc(parts[i]) });
+    }
     lastId = msg.message_id;
     if (sessionId) rememberMsg(msg.message_id, sessionId);
   }
   return lastId;
+}
+function md(src) {
+  const blocks = [];
+  let s = String(src || "").replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => {
+    blocks.push(`<pre>${esc(code.replace(/\n$/, ""))}</pre>`);
+    return `\0${blocks.length - 1}\0`;
+  });
+  const inline = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => {
+    inline.push(`<code>${esc(code)}</code>`);
+    return `${inline.length - 1}`;
+  });
+  s = esc(s).replace(/^#{1,6}\s+(.+)$/gm, "<b>$1</b>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/__([^_\n]+)__/g, "<b>$1</b>").replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>").replace(/^(\s*)[-*]\s+/gm, "$1\u2022 ").replace(/^\s*---+\s*$/gm, "\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500").replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2">$1</a>').replace(/\n{3,}/g, "\n\n");
+  s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => inline[Number(i)]);
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[Number(i)]).trim();
 }
 function rememberMsg(messageId, sessionId) {
   state.msgSession[messageId] = sessionId;
@@ -437,35 +468,60 @@ async function sessionInfo(id) {
   }
 }
 var baseName = (d) => String(d || "").split(/[\\/]/).filter(Boolean).pop() || String(d || "");
-async function projects() {
-  const out = /* @__PURE__ */ new Map();
+var normDir = (d) => String(d || "").replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+var sameDir = (a, b) => !!a && !!b && normDir(a) === normDir(b);
+var underDir = (child, parent) => !!child && !!parent && (normDir(child) + "/").startsWith(normDir(parent) + "/");
+var worktreeById = /* @__PURE__ */ new Map();
+async function loadWorktrees() {
   try {
+    const m = /* @__PURE__ */ new Map();
     for (const p of listOf(await ocGet("/api/project"))) {
       const dir = p.worktree || p.directory || p.path;
-      if (!dir || dir === "/") continue;
-      out.set(p.id || dir, { id: p.id || null, directory: dir, name: p.name || baseName(dir), updated: p.time && (p.time.updated || p.time.initialized) || 0 });
+      if (p.id && dir && dir !== "/") m.set(p.id, dir);
     }
+    worktreeById = m;
   } catch (e) {
-    log("\u043F\u0440\u043E\u0435\u043A\u0442\u044B:", e.message);
+    log("\u043F\u0440\u043E\u0435\u043A\u0442\u044B OpenCode:", e.message);
+  }
+  return worktreeById;
+}
+var sessionDir = (s) => s.directory || s.projectId && worktreeById.get(s.projectId) || null;
+async function projects() {
+  await loadWorktrees();
+  let list;
+  if (Array.isArray(state.ocProjects) && state.ocProjects.length) {
+    list = state.ocProjects.map((p) => ({ id: p.id, directory: p.directory, name: p.name || baseName(p.directory), updated: 0 }));
+  } else {
+    const seen = /* @__PURE__ */ new Map();
+    for (const dir of worktreeById.values()) if (!seen.has(normDir(dir))) seen.set(normDir(dir), { id: null, directory: dir, name: baseName(dir), updated: 0 });
+    list = [...seen.values()];
   }
   try {
     for (const s of await recentSessions()) {
-      const key = s.projectId || s.directory;
-      if (!key) continue;
-      const p = out.get(key);
-      if (p) p.updated = Math.max(p.updated || 0, s.updated);
-      else if (s.directory) out.set(key, { id: s.projectId, directory: s.directory, name: baseName(s.directory), updated: s.updated });
+      const d = sessionDir(s);
+      const p = d && list.find((x) => underDir(d, x.directory));
+      if (p) p.updated = Math.max(p.updated, s.updated);
     }
   } catch {
   }
-  return [...out.values()].sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  return list.sort((a, b) => b.updated - a.updated || a.name.localeCompare(b.name));
 }
-var inProject = (s, p) => !!p && (p.id && s.projectId === p.id || p.directory && s.directory && sameDir(s.directory, p.directory));
-var sameDir = (a, b) => String(a).replace(/[\\/]+$/, "").toLowerCase() === String(b).replace(/[\\/]+$/, "").toLowerCase();
+var inProject = (s, p) => !!p && underDir(sessionDir(s), p.directory);
 async function leadSession(p) {
+  await loadWorktrees();
   const roots = (await recentSessions()).filter((s) => !s.parentId && inProject(s, p));
   return roots.find((s) => s.agent === "lead") || roots[0] || null;
 }
+var MENU = {
+  keyboard: [
+    [{ text: "\u{1F4C1} \u041F\u0440\u043E\u0435\u043A\u0442" }, { text: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430" }],
+    [{ text: "\u{1F4CB} \u0421\u0435\u0441\u0441\u0438\u0438" }, { text: "\u{1F4CA} \u0421\u0442\u0430\u0442\u0443\u0441" }, { text: "\u23F9 \u0421\u0442\u043E\u043F" }]
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+  input_field_placeholder: "\u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E\u2026"
+};
+var MENU_CMD = { "\u{1F4C1} \u041F\u0440\u043E\u0435\u043A\u0442": "project", "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430": "new", "\u{1F4CB} \u0421\u0435\u0441\u0441\u0438\u0438": "sessions", "\u{1F4CA} \u0421\u0442\u0430\u0442\u0443\u0441": "status", "\u23F9 \u0421\u0442\u043E\u043F": "stop" };
 var HELP = [
   "<b>\u041A\u0430\u043A \u0440\u0430\u0431\u043E\u0442\u0430\u0442\u044C</b>",
   "1. /project \u2014 \u0432\u044B\u0431\u0440\u0430\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442.",
@@ -481,7 +537,10 @@ var HELP = [
   "/help \u2014 \u044D\u0442\u0430 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430"
 ].join("\n");
 function projectButtons(list) {
-  return list.slice(0, 12).map((p, i) => [{ text: (state.project && sameDir(state.project.directory, p.directory) ? "\u25CF " : "") + p.name, callback_data: `p:${i}` }]);
+  const btn = list.slice(0, 12).map((p, i) => ({ text: `${state.project && sameDir(state.project.directory, p.directory) ? "\u2705" : "\u{1F4C1}"} ${p.name}`, callback_data: `p:${i}` }));
+  const rows = [];
+  for (let i = 0; i < btn.length; i += 2) rows.push(btn.slice(i, i + 2));
+  return rows;
 }
 var projectChoices = [];
 var sessionChoices = [];
@@ -491,6 +550,7 @@ async function askProject(chatId, intro = "\u0412\u044B\u0431\u0435\u0440\u0438\
   return reply(chatId, intro, { reply_markup: { inline_keyboard: projectButtons(projectChoices) } });
 }
 async function currentTarget() {
+  await loadWorktrees();
   if (state.target) {
     const s = await sessionInfo(state.target);
     if (s && !s.archived && (!state.project || inProject(s, state.project))) return s;
@@ -518,6 +578,12 @@ async function startNew(chatId, text) {
     await reply(chatId, `\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043D\u0430\u0447\u0430\u0442\u044C \u0437\u0430\u0434\u0430\u0447\u0443: ${esc(e.message)}`);
   }
 }
+function projectName(dir) {
+  if (!dir) return "";
+  const p = (state.ocProjects || []).find((x) => underDir(dir, x.directory));
+  return p ? p.name : baseName(dir);
+}
+var ROLE_ICON = { lead: "\u{1F9D1}\u200D\u{1F4BC}", developer: "\u{1F468}\u200D\u{1F4BB}", reviewer: "\u{1F50D}", integrator: "\u{1F9E9}", tester: "\u{1F9EA}", explore: "\u{1F5FA}", general: "\u{1F916}" };
 function roleTitle(s) {
   if (!s) return "\u0441\u0435\u0441\u0441\u0438\u044F";
   const role = s.agent ? ROLE[s.agent] || s.agent : "";
@@ -547,13 +613,14 @@ async function onCommand(chatId, cmd, arg) {
       });
     case "sessions": {
       if (!state.project) return askProject(chatId, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442:");
+      await loadWorktrees();
       const all = (await recentSessions()).filter((s) => !s.parentId && inProject(s, state.project)).slice(0, 10);
       sessionChoices = all;
       if (!all.length) return reply(chatId, "\u0412 \u044D\u0442\u043E\u043C \u043F\u0440\u043E\u0435\u043A\u0442\u0435 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u0441\u0435\u0441\u0441\u0438\u0439. \u041D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443 \u2014 \u043D\u0430\u0447\u043D\u0443 \u043D\u043E\u0432\u0443\u044E.");
       const cur = await currentTarget();
       return reply(chatId, `\u0421\u0435\u0441\u0441\u0438\u0438 <b>${esc(state.project.name)}</b> \u2014 \u043A\u043E\u043C\u0443 \u043F\u0438\u0441\u0430\u0442\u044C:`, {
         reply_markup: {
-          inline_keyboard: all.map((s, i) => [{ text: `${cur && cur.id === s.id ? "\u25CF " : ""}${roleTitle(s)}`.slice(0, 60), callback_data: `s:${i}` }])
+          inline_keyboard: all.map((s, i) => [{ text: `${cur && cur.id === s.id ? "\u2705" : s.agent && ROLE_ICON[s.agent] || "\u{1F4AC}"} ${s.title}`.slice(0, 60), callback_data: `s:${i}` }])
         }
       });
     }
@@ -567,10 +634,11 @@ async function onCommand(chatId, cmd, arg) {
       } catch {
         st = "\u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E";
       }
-      const ru = { idle: "\u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D", busy: "\u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442", waiting: "\u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430" }[st] || st;
-      return reply(chatId, `\u041F\u0440\u043E\u0435\u043A\u0442 <b>${esc(state.project.name)}</b>
-\u041F\u0438\u0448\u0443 \u0432: <i>${esc(roleTitle(t))}</i>
-\u0421\u0435\u0439\u0447\u0430\u0441: <b>${ru}</b>`);
+      const ru = { idle: "\u2615 \u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D", busy: "\u2699\uFE0F \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442", waiting: "\u2753 \u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430" }[st] || st;
+      return reply(chatId, `\u{1F4C1} <b>${esc(state.project.name)}</b>
+${t.agent && ROLE_ICON[t.agent] || "\u{1F4AC}"} ${esc(roleTitle(t))}
+
+${ru}`, { reply_markup: MENU });
     }
     case "stop": {
       const t = await currentTarget();
@@ -594,6 +662,7 @@ async function onCommand(chatId, cmd, arg) {
 async function onText(chatId, msg) {
   const text = String(msg.text || "").trim();
   if (!text) return;
+  if (MENU_CMD[text]) return onCommand(chatId, MENU_CMD[text], "");
   if (text.startsWith("/")) {
     const [c, ...rest] = text.slice(1).split(/\s+/);
     return onCommand(chatId, c.split("@")[0].toLowerCase(), rest.join(" ").trim());
@@ -633,9 +702,12 @@ async function onCallback(q) {
       const lead = await leadSession(p);
       return reply(
         chatId,
-        `\u041F\u0440\u043E\u0435\u043A\u0442: <b>${esc(p.name)}</b>
-` + (lead ? `\u041F\u0438\u0448\u0443 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E: <i>${esc(lead.title)}</i>
-\u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 \u2014 /new` : "\u0421\u0435\u0441\u0441\u0438\u0439 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443, \u043D\u0430\u0447\u043D\u0443 \u043D\u043E\u0432\u0443\u044E.")
+        `\u{1F4C1} <b>${esc(p.name)}</b>
+
+` + (lead ? `\u{1F9D1}\u200D\u{1F4BC} \u041F\u0438\u0448\u0443 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044E: <i>${esc(lead.title)}</i>
+
+\u041F\u0440\u043E\u0441\u0442\u043E \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435. \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 \u2014 \xAB\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430\xBB.` : "\u0421\u0435\u0441\u0441\u0438\u0439 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443, \u0438 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044C \u043D\u0430\u0447\u043D\u0451\u0442 \u0440\u0430\u0431\u043E\u0442\u0443."),
+        { reply_markup: MENU }
       );
     }
     if (kind === "s") {
@@ -765,14 +837,17 @@ async function onSessionEvent(req) {
   const c = req.content || {};
   const s = await sessionInfo(ev.session.id) || { id: ev.session.id, title: c.sessionTitle || "\u0421\u0435\u0441\u0441\u0438\u044F", agent: null, parentId: ev.session.parentId };
   if (c.sessionTitle) s.title = c.sessionTitle;
-  const proj = ev.project && ev.project.directory ? baseName(ev.project.directory) : "";
-  const where = `${proj ? `\u{1F4C1} ${esc(proj)} \xB7 ` : ""}<i>${esc(roleTitle(s))}</i>`;
+  const proj = projectName(ev.project && ev.project.directory);
+  const icon = s.agent && ROLE_ICON[s.agent] || "\u{1F916}";
+  const role = s.agent ? ROLE[s.agent] || s.agent : "\u0410\u0433\u0435\u043D\u0442";
+  const where = `${icon} <b>${esc(role)}</b> \xB7 ${esc(s.title)}${proj ? `
+<i>\u{1F4C1} ${esc(proj)}</i>` : ""}`;
   const isHelper = !!ev.session.parentId;
   switch (ev.type) {
     case "turn-finished": {
       if (isHelper) return;
       const body = (c.reply || "").trim() || "(\u0431\u0435\u0437 \u0442\u0435\u043A\u0441\u0442\u0430)";
-      await sendOwner({ html: `\u2705 ${where}`, body: c.replyTruncated ? body + "\n\u2026" : body, sessionId: ev.session.id });
+      await sendOwner({ html: where, body: c.replyTruncated ? body + "\n\u2026" : body, markdown: true, sessionId: ev.session.id });
       return;
     }
     case "turn-failed": {
@@ -868,7 +943,7 @@ async function handleUpdate(u) {
       });
       await host.emit("status", publicStatus()).catch(() => {
       });
-      await reply(chatId, "\u{1F517} \u0413\u043E\u0442\u043E\u0432\u043E, \u0431\u043E\u0442 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D \u043A \u0432\u0430\u043C. \u0411\u043E\u043B\u044C\u0448\u0435 \u043D\u0438\u043A\u0442\u043E \u0438\u043C \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F \u043D\u0435 \u0441\u043C\u043E\u0436\u0435\u0442.\n\n" + HELP);
+      await reply(chatId, "\u{1F517} <b>\u0413\u043E\u0442\u043E\u0432\u043E!</b> \u0411\u043E\u0442 \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043D \u043A \u0432\u0430\u043C \u2014 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0438\u043A\u0442\u043E \u0438\u043C \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F \u043D\u0435 \u0441\u043C\u043E\u0436\u0435\u0442.\n\n" + HELP, { reply_markup: MENU });
       return askProject(chatId);
     }
     if (msg) await reply(chatId, "\u0427\u0442\u043E\u0431\u044B \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u0442\u044C \u0431\u043E\u0442\u0430, \u043E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 <code>/start \u041A\u041E\u0414</code> \u2014 \u043A\u043E\u0434 \u043F\u043E\u043A\u0430\u0437\u0430\u043D \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 Telegram \u0432 OpenChamber.");
@@ -955,6 +1030,18 @@ var server = import_node_http.default.createServer(async (req, res) => {
       return;
     }
     if (url.pathname === "/status") return send(200, publicStatus());
+    if (url.pathname === "/projects" && req.method === "POST") {
+      const { projects: list } = JSON.parse(await readBody(req) || "{}");
+      if (Array.isArray(list)) {
+        state.ocProjects = list.filter((p) => p && typeof p.directory === "string" && p.directory).slice(0, 50).map((p) => ({ id: String(p.id || ""), name: String(p.name || baseName(p.directory)).slice(0, 60), directory: p.directory }));
+        if (state.project) {
+          const same = state.ocProjects.find((x) => sameDir(x.directory, state.project.directory));
+          if (same) state.project = { ...state.project, name: same.name };
+        }
+        save();
+      }
+      return send(200, { ok: true });
+    }
     if (url.pathname === "/token" && req.method === "POST") {
       const { token } = JSON.parse(await readBody(req) || "{}");
       const t = String(token || "").trim();
