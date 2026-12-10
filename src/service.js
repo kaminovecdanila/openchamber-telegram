@@ -346,7 +346,7 @@ async function currentTarget() {
 // а помощник ещё работает, события нет — поэтому за сессиями, куда вы писали (и за идущими),
 // следим сами: как только руководитель свободен, присылаем его последний ответ, если он новый.
 
-const watches = new Map(); // sessionId -> { since, until }
+const watches = new Map(); // sessionId -> { until, baseline }
 const WATCH_MS = 6 * 60 * 60 * 1000;
 const hashText = (s) => crypto.createHash('sha1').update(String(s).trim()).digest('hex').slice(0, 16);
 
@@ -362,9 +362,24 @@ function markDelivered(sid, text) {
   return list;
 }
 
-function watch(sid, since = Date.now()) {
+/**
+ * Следить за сессией. Присылаем только ответ, которого не было в момент начала наблюдения
+ * (baseline), — так старые, уже закрытые диалоги никогда не приходят.
+ */
+async function watch(sid) {
   const w = watches.get(sid);
-  watches.set(sid, { since: w ? Math.min(w.since, since) : since, until: Date.now() + WATCH_MS });
+  if (w) {
+    w.until = Date.now() + WATCH_MS;
+    return;
+  }
+  const entry = { until: Date.now() + WATCH_MS, baseline: undefined };
+  watches.set(sid, entry);
+  try {
+    const r = await lastReplyText(sid);
+    entry.baseline = r ? hashText(r.text) : '';
+  } catch {
+    entry.baseline = '';
+  }
 }
 
 /** Последний законченный ответ агента в сессии: { text, at } или null. */
@@ -410,7 +425,10 @@ async function watchTick() {
     try {
       for (const s of listOf(await ocGet('/api/session/active')).map(normSession).filter(Boolean)) {
         sessionCache.set(s.id, s);
-        if (!s.parentId) watch(s.id, Date.now() - 60000);
+        if (s.parentId || watches.has(s.id)) continue;
+        // «активные» у OpenCode — не всегда работающие: берём только те, что сейчас реально заняты
+        const st = await host.sessions.status(s.id).catch(() => null);
+        if (st && st.status === 'busy') await watch(s.id);
       }
     } catch {
       /* старый OpenCode без /active */
@@ -425,7 +443,9 @@ async function watchTick() {
       const st = (await host.sessions.status(sid)).status;
       if (st === 'busy') continue; // ещё отвечает
       const r = await lastReplyText(sid);
-      if (!r || r.at < w.since - 5000 || wasDelivered(sid, r.text)) continue;
+      if (w.baseline === undefined) continue; // ещё запоминаем, что было до
+      if (!r || hashText(r.text) === w.baseline || wasDelivered(sid, r.text)) continue;
+      w.baseline = hashText(r.text);
       markDelivered(sid, r.text);
       const s = (await sessionInfo(sid)) || { id: sid, title: 'Сессия', agent: null };
       await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid });
@@ -438,7 +458,7 @@ setInterval(() => void watchTick().catch((e) => log('наблюдение', e)),
 
 async function sendToAgent(chatId, sessionId, text) {
   try {
-    watch(sessionId);
+    await watch(sessionId);
     await host.sessions.send(sessionId, text);
     const s = await sessionInfo(sessionId);
     await reply(chatId, `📨 <i>${esc(roleTitle(s))}</i> — получил, ответ пришлю сюда`);
@@ -452,7 +472,7 @@ async function startNew(chatId, text) {
   try {
     const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
     state.target = r.sessionId;
-    watch(r.sessionId);
+    void watch(r.sessionId);
     save();
     await reply(chatId, `🆕 Начал новую задачу в <b>${esc(state.project.name)}</b>. Ответ руководителя пришлю сюда.`);
   } catch (e) {

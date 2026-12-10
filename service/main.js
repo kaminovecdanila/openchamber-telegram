@@ -572,9 +572,20 @@ function markDelivered(sid, text) {
   save();
   return list;
 }
-function watch(sid, since = Date.now()) {
+async function watch(sid) {
   const w = watches.get(sid);
-  watches.set(sid, { since: w ? Math.min(w.since, since) : since, until: Date.now() + WATCH_MS });
+  if (w) {
+    w.until = Date.now() + WATCH_MS;
+    return;
+  }
+  const entry = { until: Date.now() + WATCH_MS, baseline: void 0 };
+  watches.set(sid, entry);
+  try {
+    const r = await lastReplyText(sid);
+    entry.baseline = r ? hashText(r.text) : "";
+  } catch {
+    entry.baseline = "";
+  }
 }
 async function lastReplyText(sid) {
   let raw;
@@ -611,7 +622,9 @@ async function watchTick() {
     try {
       for (const s of listOf(await ocGet("/api/session/active")).map(normSession).filter(Boolean)) {
         sessionCache.set(s.id, s);
-        if (!s.parentId) watch(s.id, Date.now() - 6e4);
+        if (s.parentId || watches.has(s.id)) continue;
+        const st = await host.sessions.status(s.id).catch(() => null);
+        if (st && st.status === "busy") await watch(s.id);
       }
     } catch {
     }
@@ -625,7 +638,9 @@ async function watchTick() {
       const st = (await host.sessions.status(sid)).status;
       if (st === "busy") continue;
       const r = await lastReplyText(sid);
-      if (!r || r.at < w.since - 5e3 || wasDelivered(sid, r.text)) continue;
+      if (w.baseline === void 0) continue;
+      if (!r || hashText(r.text) === w.baseline || wasDelivered(sid, r.text)) continue;
+      w.baseline = hashText(r.text);
       markDelivered(sid, r.text);
       const s = await sessionInfo(sid) || { id: sid, title: "\u0421\u0435\u0441\u0441\u0438\u044F", agent: null };
       await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid });
@@ -637,7 +652,7 @@ async function watchTick() {
 setInterval(() => void watchTick().catch((e) => log("\u043D\u0430\u0431\u043B\u044E\u0434\u0435\u043D\u0438\u0435", e)), 4e3);
 async function sendToAgent(chatId, sessionId, text) {
   try {
-    watch(sessionId);
+    await watch(sessionId);
     await host.sessions.send(sessionId, text);
     const s = await sessionInfo(sessionId);
     await reply(chatId, `\u{1F4E8} <i>${esc(roleTitle(s))}</i> \u2014 \u043F\u043E\u043B\u0443\u0447\u0438\u043B, \u043E\u0442\u0432\u0435\u0442 \u043F\u0440\u0438\u0448\u043B\u044E \u0441\u044E\u0434\u0430`);
@@ -650,7 +665,7 @@ async function startNew(chatId, text) {
   try {
     const r = await host.sessions.start({ prompt: text, directory: state.project.directory });
     state.target = r.sessionId;
-    watch(r.sessionId);
+    void watch(r.sessionId);
     save();
     await reply(chatId, `\u{1F195} \u041D\u0430\u0447\u0430\u043B \u043D\u043E\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u0432 <b>${esc(state.project.name)}</b>. \u041E\u0442\u0432\u0435\u0442 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F \u043F\u0440\u0438\u0448\u043B\u044E \u0441\u044E\u0434\u0430.`);
   } catch (e) {
