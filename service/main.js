@@ -979,6 +979,7 @@ function roleTitle(s) {
   const role = s.agent ? ROLE[s.agent] || s.agent : "";
   return role ? `${role} \xB7 ${s.title}` : s.title;
 }
+var LIMITS_KB = { inline_keyboard: [[{ text: "\u{1F504} \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C", callback_data: "act:limits" }, { text: "\u{1F3E0} \u041C\u0435\u043D\u044E", callback_data: "nav:home" }]] };
 async function onCommand(chatId, cmd, arg) {
   switch (cmd) {
     case "start":
@@ -986,6 +987,11 @@ async function onCommand(chatId, cmd, arg) {
       return show(chatId, await screenHome());
     case "help":
       return show(chatId, screenHelp());
+    case "limits":
+    case "limit": {
+      await limitsApi.refresh();
+      return reply(chatId, limitsLines().join("\n"), { reply_markup: LIMITS_KB });
+    }
     case "project":
     case "projects":
       return show(chatId, await screenProjects());
@@ -1038,6 +1044,7 @@ async function onText(chatId, msg) {
   const text = String(msg.text || "").trim();
   if (!text) return;
   if (KEY_CMD[text]) return onCommand(chatId, KEY_CMD[text], "");
+  if (/^(лимит[аыов]*|limits?)[\s.!?]*$/i.test(text.trim())) return onCommand(chatId, "limits", "");
   if (text.startsWith("/")) {
     const [c, ...rest] = text.slice(1).split(/\s+/);
     return onCommand(chatId, c.split("@")[0].toLowerCase(), rest.join(" ").trim());
@@ -1087,6 +1094,12 @@ async function onCallback(q) {
     }
     if (kind === "act") {
       const sid = b ? sidOf.get(b) : null;
+      if (a === "limits") {
+        await done();
+        await limitsApi.refresh();
+        return tg("editMessageText", { chat_id: chatId, message_id: msgId, text: limitsLines().join("\n"), parse_mode: "HTML", reply_markup: LIMITS_KB }).catch(() => {
+        });
+      }
       if (a === "new") {
         await done();
         return askNewTask(chatId, msgId);
@@ -1519,6 +1532,7 @@ async function connectBot() {
         { command: "menu", description: "\u{1F3E0} \u0413\u043B\u0430\u0432\u043D\u043E\u0435 \u043C\u0435\u043D\u044E" },
         { command: "new", description: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430" },
         { command: "tasks", description: "\u{1F4CB} \u0417\u0430\u0434\u0430\u0447\u0438 \u043F\u0440\u043E\u0435\u043A\u0442\u0430" },
+        { command: "limits", description: "\u{1F4CA} \u041B\u0438\u043C\u0438\u0442\u044B Claude \u0438 ChatGPT" },
         { command: "help", description: "\u2754 \u041A\u0430\u043A \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F" }
       ]
     }).catch(() => {

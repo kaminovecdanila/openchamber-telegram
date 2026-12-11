@@ -573,6 +573,8 @@ function roleTitle(s) {
   return role ? `${role} · ${s.title}` : s.title;
 }
 
+const LIMITS_KB = { inline_keyboard: [[{ text: '🔄 Обновить', callback_data: 'act:limits' }, { text: '🏠 Меню', callback_data: 'nav:home' }]] };
+
 async function onCommand(chatId, cmd, arg) {
   switch (cmd) {
     case 'start':
@@ -580,6 +582,11 @@ async function onCommand(chatId, cmd, arg) {
       return show(chatId, await screenHome());
     case 'help':
       return show(chatId, screenHelp());
+    case 'limits':
+    case 'limit': {
+      await limitsApi.refresh();
+      return reply(chatId, limitsLines().join('\n'), { reply_markup: LIMITS_KB });
+    }
     case 'project':
     case 'projects':
       return show(chatId, await screenProjects());
@@ -633,6 +640,8 @@ async function onText(chatId, msg) {
   const text = String(msg.text || '').trim();
   if (!text) return;
   if (KEY_CMD[text]) return onCommand(chatId, KEY_CMD[text], '');
+  // «лимит», «лимиты», «limits» — короткая сводка, агенту не уходит
+  if (/^(лимит[аыов]*|limits?)[\s.!?]*$/i.test(text.trim())) return onCommand(chatId, 'limits', '');
   if (text.startsWith('/')) {
     const [c, ...rest] = text.slice(1).split(/\s+/);
     return onCommand(chatId, c.split('@')[0].toLowerCase(), rest.join(' ').trim());
@@ -692,6 +701,11 @@ async function onCallback(q) {
     }
     if (kind === 'act') {
       const sid = b ? sidOf.get(b) : null;
+      if (a === 'limits') {
+        await done();
+        await limitsApi.refresh();
+        return tg('editMessageText', { chat_id: chatId, message_id: msgId, text: limitsLines().join('\n'), parse_mode: 'HTML', reply_markup: LIMITS_KB }).catch(() => {});
+      }
       if (a === 'new') {
         await done();
         return askNewTask(chatId, msgId);
@@ -1160,6 +1174,7 @@ async function connectBot() {
         { command: 'menu', description: '🏠 Главное меню' },
         { command: 'new', description: '🆕 Новая задача' },
         { command: 'tasks', description: '📋 Задачи проекта' },
+        { command: 'limits', description: '📊 Лимиты Claude и ChatGPT' },
         { command: 'help', description: '❔ Как пользоваться' },
       ],
     }).catch(() => {});
