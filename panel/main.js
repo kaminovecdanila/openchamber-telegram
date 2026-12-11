@@ -2122,20 +2122,32 @@ ${GUEST_UI_LOOK_CSS}`;
   function renderLimits(s) {
     const box = $("limits");
     if (!box || box.contains(document.activeElement)) return;
-    const nums = s.limits ? `5 \u0447 \u2014 <b>${s.limits.five ?? "\u2014"}%</b>, \u043D\u0435\u0434\u0435\u043B\u044F \u2014 <b>${s.limits.week ?? "\u2014"}%</b>` : "";
-    box.innerHTML = `<h2>\u041B\u0438\u043C\u0438\u0442\u044B Claude</h2>` + (nums ? `<div class="ok">\u2714 ${nums}${s.claudeCodeFile ? ` <span class="hint">\u0438\u0437 ${esc(s.claudeCodeFile)}</span>` : ""}</div>` : "") + (s.limitsError ? `<div class="warn">${esc(s.limitsError)}</div>` : "") + `<label class="chk"><input type="checkbox" id="useCC" ${s.useClaudeCode ? "checked" : ""}> \u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code \u043D\u0430 \u044D\u0442\u043E\u043C \u043A\u043E\u043C\u043F\u044C\u044E\u0442\u0435\u0440\u0435</label><div class="hint">\u0420\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435 \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0435\u0442 \u0444\u0430\u0439\u043B <code>.credentials.json</code> \u0432 \u043F\u0430\u043F\u043A\u0435 <code>.claude</code> \u0438 \u0441\u043F\u0440\u043E\u0441\u0438\u0442 \u0443 Anthropic \u0442\u043E\u043B\u044C\u043A\u043E \u043E\u0441\u0442\u0430\u0442\u043E\u043A \u043B\u0438\u043C\u0438\u0442\u043E\u0432. \u0412\u0445\u043E\u0434 \u043D\u0438\u043A\u0443\u0434\u0430 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u044F\u0435\u0442\u0441\u044F, \u0432 Telegram \u0443\u0445\u043E\u0434\u044F\u0442 \u043E\u0434\u043D\u0438 \u043F\u0440\u043E\u0446\u0435\u043D\u0442\u044B.</div><div class="row"><input id="ccPath" placeholder="\u041F\u0430\u043F\u043A\u0430 .claude, \u0435\u0441\u043B\u0438 \u043D\u0435 \u043D\u0430\u0448\u043B\u0430\u0441\u044C \u0441\u0430\u043C\u0430 (\u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 D:\\.claude)" value="${esc(s.claudeCodePath)}"><button id="saveCC">\u041F\u0440\u0438\u043C\u0435\u043D\u0438\u0442\u044C</button></div>` + (s.quotaReceived && !s.limits ? `<details><summary class="hint">\u0427\u0442\u043E \u043F\u0435\u0440\u0435\u0434\u0430\u043B OpenChamber</summary><div class="hint">${s.quotaReceived.map(esc).join("<br>") || "\u043D\u0438\u0447\u0435\u0433\u043E"}</div></details>` : "");
+    const L = s.limits || {};
+    const when = (ms) => {
+      if (!ms) return "";
+      const d = new Date(ms);
+      return ` \xB7 \u0434\u043E ${d.toLocaleString("ru-RU", { weekday: d.toDateString() === (/* @__PURE__ */ new Date()).toDateString() ? void 0 : "short", hour: "2-digit", minute: "2-digit" })}`;
+    };
+    const prov = (p) => {
+      if (!p) return "";
+      const w = (n, x) => x && x.pct !== null ? `${n} <b>${x.pct}%</b><span class="hint">${when(x.resetAt)}</span>` : "";
+      const nums = [w("5 \u0447", p.five), w("\u043D\u0435\u0434\u0435\u043B\u044F", p.week)].filter(Boolean).join(", ");
+      return nums ? `<div class="ok">\u2714 <b>${esc(p.name)}</b>: ${nums}${p.source ? ` <span class="hint">\xB7 ${esc(p.source)}</span>` : ""}</div>` : `<div class="warn"><b>${esc(p.name)}</b>: ${esc(p.error || "\u0437\u0430\u0433\u0440\u0443\u0436\u0430\u044E\u2026")}</div>`;
+    };
+    box.innerHTML = `<h2>\u041B\u0438\u043C\u0438\u0442\u044B</h2>` + prov(L.claude) + prov(L.chatgpt) + `<label class="chk"><input type="checkbox" id="alerts" ${s.limitAlertsOn ? "checked" : ""}> \u041F\u0440\u0438\u0441\u044B\u043B\u0430\u0442\u044C \u0432 Telegram \u043F\u0440\u0435\u0434\u0443\u043F\u0440\u0435\u0436\u0434\u0435\u043D\u0438\u0435 \u043F\u0440\u0438 80% \u0438 95% (\u043E\u0434\u0438\u043D \u0440\u0430\u0437 \u0434\u043E \u0441\u0431\u0440\u043E\u0441\u0430)</label><label class="chk"><input type="checkbox" id="useLocal" ${s.useLocalLogins ? "checked" : ""}> \u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code \u0438 Codex \u043D\u0430 \u044D\u0442\u043E\u043C \u043A\u043E\u043C\u043F\u044C\u044E\u0442\u0435\u0440\u0435</label><div class="hint">\u0420\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435 \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0435\u0442 <code>.claude\\.credentials.json</code> \u0438 <code>.codex\\auth.json</code> \u0438 \u0441\u043F\u0440\u043E\u0441\u0438\u0442 \u0443 Anthropic \u0438 OpenAI \u0442\u043E\u043B\u044C\u043A\u043E \u043E\u0441\u0442\u0430\u0442\u043E\u043A \u043B\u0438\u043C\u0438\u0442\u043E\u0432. \u0412\u0445\u043E\u0434 \u043D\u0438\u043A\u0443\u0434\u0430 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u044F\u0435\u0442\u0441\u044F, \u0432 Telegram \u0443\u0445\u043E\u0434\u044F\u0442 \u043E\u0434\u043D\u0438 \u043F\u0440\u043E\u0446\u0435\u043D\u0442\u044B.</div><div class="row"><input id="ccPath" placeholder="\u041F\u0430\u043F\u043A\u0430 .claude, \u0435\u0441\u043B\u0438 \u043D\u0435 \u043D\u0430\u0448\u043B\u0430\u0441\u044C \u0441\u0430\u043C\u0430 (\u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 D:\\.claude)" value="${esc(s.claudeCodePath)}"></div><div class="row"><input id="cxPath" placeholder="\u041F\u0430\u043F\u043A\u0430 .codex, \u0435\u0441\u043B\u0438 \u043D\u0435 \u043D\u0430\u0448\u043B\u0430\u0441\u044C \u0441\u0430\u043C\u0430" value="${esc(s.codexPath)}"><button id="saveCC">\u041F\u0440\u0438\u043C\u0435\u043D\u0438\u0442\u044C</button></div>` + (L.received && !(L.claude && L.claude.five) ? `<details><summary class="hint">\u0427\u0442\u043E \u043F\u0435\u0440\u0435\u0434\u0430\u043B OpenChamber</summary><div class="hint">${L.received.map(esc).join("<br>") || "\u043D\u0438\u0447\u0435\u0433\u043E"}</div></details>` : "");
     $("saveCC").onclick = async () => {
       $("saveCC").disabled = true;
+      $("saveCC").textContent = "\u041F\u0440\u043E\u0432\u0435\u0440\u044F\u044E\u2026";
       try {
-        const r = await call("POST", "/limits", { useClaudeCode: $("useCC").checked, path: $("ccPath").value });
-        box.blur?.();
+        const r = await call("POST", "/limits", { alerts: $("alerts").checked, useLocal: $("useLocal").checked, claudePath: $("ccPath").value, codexPath: $("cxPath").value });
         document.activeElement?.blur?.();
         render(r);
       } catch (e) {
         $("err").textContent = e.message;
       }
     };
-    $("useCC").onchange = () => $("saveCC").click();
+    $("useLocal").onchange = () => $("saveCC").click();
+    $("alerts").onchange = () => $("saveCC").click();
   }
   $("change").onclick = () => {
     $("change").hidden = true;
@@ -2170,6 +2182,6 @@ ${GUEST_UI_LOOK_CSS}`;
   });
   void refresh();
   setInterval(() => {
-    if (!document.querySelector("#tok:focus, #ccPath:focus")) void refresh();
+    if (!document.querySelector("#tok:focus, #ccPath:focus, #cxPath:focus")) void refresh();
   }, 5e3);
 })();

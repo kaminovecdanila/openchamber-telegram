@@ -67,27 +67,43 @@ function render(s) {
 function renderLimits(s) {
   const box = $('limits');
   if (!box || box.contains(document.activeElement)) return;
-  const nums = s.limits ? `5 ч — <b>${s.limits.five ?? '—'}%</b>, неделя — <b>${s.limits.week ?? '—'}%</b>` : '';
+  const L = s.limits || {};
+  const when = (ms) => {
+    if (!ms) return '';
+    const d = new Date(ms);
+    return ` · до ${d.toLocaleString('ru-RU', { weekday: d.toDateString() === new Date().toDateString() ? undefined : 'short', hour: '2-digit', minute: '2-digit' })}`;
+  };
+  const prov = (p) => {
+    if (!p) return '';
+    const w = (n, x) => (x && x.pct !== null ? `${n} <b>${x.pct}%</b><span class="hint">${when(x.resetAt)}</span>` : '');
+    const nums = [w('5 ч', p.five), w('неделя', p.week)].filter(Boolean).join(', ');
+    return nums
+      ? `<div class="ok">✔ <b>${esc(p.name)}</b>: ${nums}${p.source ? ` <span class="hint">· ${esc(p.source)}</span>` : ''}</div>`
+      : `<div class="warn"><b>${esc(p.name)}</b>: ${esc(p.error || 'загружаю…')}</div>`;
+  };
   box.innerHTML =
-    `<h2>Лимиты Claude</h2>` +
-    (nums ? `<div class="ok">✔ ${nums}${s.claudeCodeFile ? ` <span class="hint">из ${esc(s.claudeCodeFile)}</span>` : ''}</div>` : '') +
-    (s.limitsError ? `<div class="warn">${esc(s.limitsError)}</div>` : '') +
-    `<label class="chk"><input type="checkbox" id="useCC" ${s.useClaudeCode ? 'checked' : ''}> Брать вход из Claude Code на этом компьютере</label>` +
-    `<div class="hint">Расширение прочитает файл <code>.credentials.json</code> в папке <code>.claude</code> и спросит у Anthropic только остаток лимитов. Вход никуда больше не отправляется, в Telegram уходят одни проценты.</div>` +
-    `<div class="row"><input id="ccPath" placeholder="Папка .claude, если не нашлась сама (например D:\\.claude)" value="${esc(s.claudeCodePath)}"><button id="saveCC">Применить</button></div>` +
-    (s.quotaReceived && !s.limits ? `<details><summary class="hint">Что передал OpenChamber</summary><div class="hint">${s.quotaReceived.map(esc).join('<br>') || 'ничего'}</div></details>` : '');
+    `<h2>Лимиты</h2>` +
+    prov(L.claude) +
+    prov(L.chatgpt) +
+    `<label class="chk"><input type="checkbox" id="alerts" ${s.limitAlertsOn ? 'checked' : ''}> Присылать в Telegram предупреждение при 80% и 95% (один раз до сброса)</label>` +
+    `<label class="chk"><input type="checkbox" id="useLocal" ${s.useLocalLogins ? 'checked' : ''}> Брать вход из Claude Code и Codex на этом компьютере</label>` +
+    `<div class="hint">Расширение прочитает <code>.claude\\.credentials.json</code> и <code>.codex\\auth.json</code> и спросит у Anthropic и OpenAI только остаток лимитов. Вход никуда больше не отправляется, в Telegram уходят одни проценты.</div>` +
+    `<div class="row"><input id="ccPath" placeholder="Папка .claude, если не нашлась сама (например D:\\.claude)" value="${esc(s.claudeCodePath)}"></div>` +
+    `<div class="row"><input id="cxPath" placeholder="Папка .codex, если не нашлась сама" value="${esc(s.codexPath)}"><button id="saveCC">Применить</button></div>` +
+    (L.received && !(L.claude && L.claude.five) ? `<details><summary class="hint">Что передал OpenChamber</summary><div class="hint">${L.received.map(esc).join('<br>') || 'ничего'}</div></details>` : '');
   $('saveCC').onclick = async () => {
     $('saveCC').disabled = true;
+    $('saveCC').textContent = 'Проверяю…';
     try {
-      const r = await call('POST', '/limits', { useClaudeCode: $('useCC').checked, path: $('ccPath').value });
-      box.blur?.();
+      const r = await call('POST', '/limits', { alerts: $('alerts').checked, useLocal: $('useLocal').checked, claudePath: $('ccPath').value, codexPath: $('cxPath').value });
       document.activeElement?.blur?.();
       render(r);
     } catch (e) {
       $('err').textContent = e.message;
     }
   };
-  $('useCC').onchange = () => $('saveCC').click();
+  $('useLocal').onchange = () => $('saveCC').click();
+  $('alerts').onchange = () => $('saveCC').click();
 }
 
 $('change').onclick = () => {
@@ -129,5 +145,5 @@ host
   .catch(() => {});
 void refresh();
 setInterval(() => {
-  if (!document.querySelector('#tok:focus, #ccPath:focus')) void refresh();
+  if (!document.querySelector('#tok:focus, #ccPath:focus, #cxPath:focus')) void refresh();
 }, 5000);

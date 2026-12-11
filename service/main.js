@@ -24,10 +24,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 
 // src/service.js
 var import_node_http = __toESM(require("node:http"));
-var import_node_fs = __toESM(require("node:fs"));
-var import_node_path = __toESM(require("node:path"));
+var import_node_fs2 = __toESM(require("node:fs"));
+var import_node_path2 = __toESM(require("node:path"));
 var import_node_crypto = __toESM(require("node:crypto"));
-var import_node_os = __toESM(require("node:os"));
 
 // ../node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
@@ -328,6 +327,195 @@ var readQuotaProviderRequest = (body) => {
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 
+// src/limits.js
+var import_node_fs = __toESM(require("node:fs"));
+var import_node_os = __toESM(require("node:os"));
+var import_node_path = __toESM(require("node:path"));
+var CLAUDE_IDS = ["anthropic", "claude-agent", "claude-code"];
+var CHATGPT_IDS = ["openai", "codex", "chatgpt"];
+var QUOTA_PROVIDERS = [...CLAUDE_IDS, ...CHATGPT_IDS];
+var ANTHROPIC_URL = process.env.ANTHROPIC_USAGE_URL || "https://api.anthropic.com/api/oauth/usage";
+var CHATGPT_URL = process.env.CHATGPT_USAGE_URL || "https://chatgpt.com/backend-api/wham/usage";
+var PROVIDERS = [
+  { key: "claude", name: "Claude" },
+  { key: "chatgpt", name: "ChatGPT" }
+];
+var toMs = (v) => {
+  if (v === null || v === void 0 || v === "") return 0;
+  if (typeof v === "number") return v < 1e12 ? v * 1e3 : v;
+  const n = Number(v);
+  if (Number.isFinite(n)) return n < 1e12 ? n * 1e3 : n;
+  const d = Date.parse(v);
+  return Number.isFinite(d) ? d : 0;
+};
+var jwtExp = (token) => {
+  try {
+    const p = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"));
+    return p.exp ? p.exp * 1e3 : 0;
+  } catch {
+    return 0;
+  }
+};
+function driveDirs(name) {
+  return process.platform === "win32" ? [..."CDEFGH"].map((d) => `${d}:\\${name}`) : [];
+}
+function readJsonFirst(files) {
+  for (const f of files) {
+    try {
+      return { file: f, json: JSON.parse(import_node_fs.default.readFileSync(f, "utf8")) };
+    } catch {
+    }
+  }
+  return null;
+}
+var asFile = (p, file) => /\.json$/i.test(p) ? p : import_node_path.default.join(p, file);
+var clean = (p) => String(p || "").trim().replace(/^"|"$/g, "");
+function claudeLocal(dir) {
+  const dirs = [clean(dir), process.env.CLAUDE_CONFIG_DIR, import_node_path.default.join(import_node_os.default.homedir(), ".claude"), ...driveDirs(".claude")].filter(Boolean);
+  const r = readJsonFirst([...new Set(dirs)].map((d) => asFile(d, ".credentials.json")));
+  const o = r && r.json && r.json.claudeAiOauth;
+  if (!o || !o.accessToken) return null;
+  return { file: r.file, access: o.accessToken, expires: toMs(o.expiresAt), plan: o.subscriptionType || null };
+}
+function codexLocal(dir) {
+  const dirs = [clean(dir), process.env.CODEX_HOME, import_node_path.default.join(import_node_os.default.homedir(), ".codex"), ...driveDirs(".codex")].filter(Boolean);
+  const r = readJsonFirst([...new Set(dirs)].map((d) => asFile(d, "auth.json")));
+  const t = r && r.json && r.json.tokens;
+  if (!t || !t.access_token) return null;
+  return { file: r.file, access: t.access_token, accountId: t.account_id || null, expires: jwtExp(t.access_token), plan: null };
+}
+async function getJson(url, headers) {
+  const r = await fetch(url, { headers: { Accept: "application/json", ...headers }, signal: AbortSignal.timeout(15e3) });
+  if (r.status === 401 || r.status === 403) {
+    const e = new Error("\u0432\u0445\u043E\u0434 \u0443\u0441\u0442\u0430\u0440\u0435\u043B");
+    e.auth = true;
+    throw e;
+  }
+  if (!r.ok) throw new Error(`\u0441\u0435\u0440\u0432\u0435\u0440 \u043E\u0442\u0432\u0435\u0442\u0438\u043B ${r.status}`);
+  return r.json();
+}
+async function fetchClaude(cred) {
+  const j = await getJson(ANTHROPIC_URL, { Authorization: `Bearer ${cred.access}`, "anthropic-beta": "oauth-2025-04-20" });
+  const w = (x) => x && typeof x.utilization === "number" ? { pct: Math.round(x.utilization), resetAt: toMs(x.resets_at) || null } : null;
+  return { five: w(j.five_hour), week: w(j.seven_day) };
+}
+async function fetchChatGPT(cred) {
+  const h = { Authorization: `Bearer ${cred.access}`, "User-Agent": "codex-cli" };
+  if (cred.accountId) h["ChatGPT-Account-Id"] = cred.accountId;
+  const j = await getJson(CHATGPT_URL, h);
+  const rl = j.rate_limit || j.rateLimit || {};
+  const now = Date.now();
+  const w = (x) => {
+    if (!x || typeof x.used_percent !== "number") return null;
+    const resetAt = x.reset_at ? toMs(x.reset_at) : x.reset_after_seconds ? now + x.reset_after_seconds * 1e3 : null;
+    return { pct: Math.round(x.used_percent), resetAt, seconds: x.limit_window_seconds || null };
+  };
+  const wins = [w(rl.primary_window), w(rl.secondary_window)].filter(Boolean);
+  const five = wins.find((x) => x.seconds && x.seconds <= 86400) || wins[0] || null;
+  const week = wins.find((x) => x !== five) || null;
+  return { five, week, plan: j.plan_type || null };
+}
+var HOW = {
+  claude: "\u043D\u0435\u0442 \u0432\u0445\u043E\u0434\u0430 \u0432 Claude \u043F\u043E \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0435: \u0432\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \xAB\u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code \u0438 Codex\xBB \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445 \u0438\u043B\u0438 \u0443\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u0430\u043F\u043A\u0443 .claude",
+  chatgpt: "\u043D\u0435\u0442 \u0432\u0445\u043E\u0434\u0430 \u0432 ChatGPT: \u0432\u043E\u0439\u0434\u0438\u0442\u0435 \u0432 Codex (\u0438\u043B\u0438 \u0432 ChatGPT \u0432 OpenCode) \u0438 \u0432\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \xAB\u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code \u0438 Codex\xBB"
+};
+var EXPIRED = {
+  claude: "\u0432\u0445\u043E\u0434 Claude Code \u0438\u0441\u0442\u0451\u043A \u2014 \u043E\u0431\u043D\u043E\u0432\u0438\u0442\u0441\u044F, \u043A\u043E\u0433\u0434\u0430 \u0430\u0433\u0435\u043D\u0442 Claude \u0441\u043D\u043E\u0432\u0430 \u043F\u043E\u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442",
+  chatgpt: "\u0432\u0445\u043E\u0434 Codex \u0438\u0441\u0442\u0451\u043A \u2014 \u043E\u0431\u043D\u043E\u0432\u0438\u0442\u0441\u044F, \u043A\u043E\u0433\u0434\u0430 Codex \u0441\u043D\u043E\u0432\u0430 \u043F\u043E\u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442"
+};
+function createLimits({ settings, onUpdate, label = "\u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435" }) {
+  const data = { claude: null, chatgpt: null };
+  for (const p of PROVIDERS) data[p.key] = { five: null, week: null, at: 0, error: null, source: null, plan: null };
+  const fromOC = { claude: null, chatgpt: null };
+  let received = null;
+  let running = null;
+  function credFor(key) {
+    const s = settings() || {};
+    if (s.useLocal) {
+      const c = key === "claude" ? claudeLocal(s.claudePath) : codexLocal(s.codexPath);
+      if (c) return { ...c, source: c.file };
+    }
+    return fromOC[key] ? { ...fromOC[key], source: "OpenCode" } : null;
+  }
+  async function refreshOne(key) {
+    const d = data[key];
+    const cred = credFor(key);
+    if (!cred) {
+      d.error = d.five ? d.error : HOW[key];
+      d.source = null;
+      return;
+    }
+    d.source = cred.source;
+    if (cred.expires && cred.expires < Date.now() + 3e4) {
+      d.error = cred.source === "OpenCode" ? "\u0432\u0445\u043E\u0434 \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber" : EXPIRED[key];
+      return;
+    }
+    try {
+      const r = key === "claude" ? await fetchClaude(cred) : await fetchChatGPT(cred);
+      Object.assign(d, { five: r.five, week: r.week, plan: r.plan || cred.plan || null, at: Date.now(), error: null });
+    } catch (e) {
+      d.error = e.auth ? cred.source === "OpenCode" ? "\u0432\u0445\u043E\u0434 \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber" : EXPIRED[key] : `\u043D\u0435\u0442 \u0434\u0430\u043D\u043D\u044B\u0445 (${e.message})`;
+    }
+  }
+  async function refresh() {
+    if (running) return running;
+    running = (async () => {
+      await Promise.all(PROVIDERS.map((p) => refreshOne(p.key)));
+      try {
+        onUpdate && onUpdate(snapshot());
+      } catch {
+      }
+    })().finally(() => running = null);
+    return running;
+  }
+  function snapshot() {
+    const out = { received };
+    for (const p of PROVIDERS) {
+      const d = data[p.key];
+      out[p.key] = { name: p.name, five: d.five, week: d.week, at: d.at || null, error: d.error, source: d.source, plan: d.plan };
+    }
+    return out;
+  }
+  async function handleQuota(body) {
+    const req = readQuotaProviderRequest(body);
+    if (!req) return null;
+    const creds = req.input && req.input.credentials || {};
+    received = Object.entries(creds).map(([id, c]) => `${id}: ${c && c.type ? c.type : "?"} [${Object.keys(c || {}).filter((k2) => k2 !== "type").join(", ")}]`);
+    const pick = (ids) => ids.map((i) => creds[i]).find((c) => c && c.type === "oauth" && c.access);
+    const cl = pick(CLAUDE_IDS);
+    const gp = pick(CHATGPT_IDS);
+    fromOC.claude = cl ? { access: cl.access, expires: cl.expires || 0 } : null;
+    fromOC.chatgpt = gp ? { access: gp.access, expires: gp.expires || 0, accountId: gp.accountId || null } : null;
+    await refresh();
+    const windows = {};
+    const put = (k2, w, sec) => {
+      if (w && w.pct !== null && w.pct !== void 0) windows[k2] = { usedPercent: w.pct, windowSeconds: sec, resetAt: w.resetAt || null };
+    };
+    put("5h", data.claude.five, 18e3);
+    put("weekly", data.claude.week, 604800);
+    put("chatgpt-5h", data.chatgpt.five, 18e3);
+    put("chatgpt-weekly", data.chatgpt.week, 604800);
+    const errs = PROVIDERS.filter((p) => data[p.key].error && !data[p.key].five).map((p) => `${p.name}: ${data[p.key].error}`);
+    if (!Object.keys(windows).length) return { ok: true, data: { ok: false, configured: true, error: errs.join("; ") || "\u043D\u0435\u0442 \u0434\u0430\u043D\u043D\u044B\u0445", usage: null } };
+    return {
+      ok: true,
+      data: { ok: true, configured: true, planLabel: `Claude + ChatGPT (${label})`, ...errs.length ? { error: errs.join("; ") } : {}, usage: { windows } }
+    };
+  }
+  function start() {
+    setTimeout(() => void refresh(), 3e3);
+    setInterval(() => void refresh(), 5 * 60 * 1e3);
+  }
+  return { refresh, snapshot, handleQuota, start };
+}
+function fmtReset(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const hh = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === (/* @__PURE__ */ new Date()).toDateString()) return hh;
+  return `${["\u0432\u0441", "\u043F\u043D", "\u0432\u0442", "\u0441\u0440", "\u0447\u0442", "\u043F\u0442", "\u0441\u0431"][d.getDay()]} ${hh}`;
+}
+
 // src/service.js
 var PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 var TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN || "";
@@ -346,18 +534,18 @@ var ROLE = {
   explore: "\u041F\u043E\u0438\u0441\u043A",
   general: "\u041F\u043E\u043C\u043E\u0449\u043D\u0438\u043A"
 };
-var STATE_FILE = import_node_path.default.join(DATA, "telegram.json");
+var STATE_FILE = import_node_path2.default.join(DATA, "telegram.json");
 var state = { botToken: "", ownerId: null, pairCode: "", project: null, target: null, msgSession: {}, pending: null };
 try {
-  state = { ...state, ...JSON.parse(import_node_fs.default.readFileSync(STATE_FILE, "utf8")) };
+  state = { ...state, ...JSON.parse(import_node_fs2.default.readFileSync(STATE_FILE, "utf8")) };
 } catch {
 }
 if (!state.pairCode) state.pairCode = newCode();
 var save = () => {
   try {
-    import_node_fs.default.mkdirSync(DATA, { recursive: true });
-    import_node_fs.default.writeFileSync(STATE_FILE + ".tmp", JSON.stringify(state, null, 2));
-    import_node_fs.default.renameSync(STATE_FILE + ".tmp", STATE_FILE);
+    import_node_fs2.default.mkdirSync(DATA, { recursive: true });
+    import_node_fs2.default.writeFileSync(STATE_FILE + ".tmp", JSON.stringify(state, null, 2));
+    import_node_fs2.default.renameSync(STATE_FILE + ".tmp", STATE_FILE);
   } catch (e) {
     log("\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435", e);
   }
@@ -464,7 +652,7 @@ async function ocGet(p) {
 }
 var listOf = (j) => Array.isArray(j) ? j : j && (j.data || j.items) || [];
 var sessionCache = /* @__PURE__ */ new Map();
-function toMs(v) {
+function toMs2(v) {
   if (typeof v === "string") {
     const n = Number(v);
     v = Number.isFinite(n) ? n : Date.parse(v);
@@ -482,7 +670,7 @@ function normSession(s) {
     parentId: s.parentID || s.parentId || null,
     projectId: s.projectID || s.projectId || null,
     directory,
-    updated: toMs(s.time && (s.time.updated || s.time.created)),
+    updated: toMs2(s.time && (s.time.updated || s.time.created)),
     archived: !!(s.time && s.time.archived)
   };
 }
@@ -1354,165 +1542,77 @@ function publicStatus() {
     error: status.lastError || null,
     polling: status.polling,
     opencode: !!OC,
-    limits: limits.five ? { five: limits.five.pct, week: limits.week && limits.week.pct } : null,
-    limitsError: limits.error,
-    limitsAt: limits.at || null,
-    useClaudeCode: !!state.useClaudeCode,
+    limits: limitsApi.snapshot(),
+    useLocalLogins: !!(state.useLocalLogins ?? state.useClaudeCode),
     claudeCodePath: state.claudeCodePath || "",
-    claudeCodeFile: limits.source || null,
-    quotaReceived: limits.received || null
+    codexPath: state.codexPath || "",
+    limitAlertsOn: !!state.limitAlertsOn
   };
 }
-var CLAUDE_PROVIDERS = ["anthropic", "claude-agent", "claude-code"];
-var USAGE_URL = process.env.ANTHROPIC_USAGE_URL || "https://api.anthropic.com/api/oauth/usage";
-var claudeCred = null;
-var limits = { at: 0, five: null, week: null, error: null };
-var pctOf = (w) => w && typeof w.utilization === "number" ? Math.round(w.utilization) : null;
-var resetOf = (w) => w && w.resets_at ? toMs(w.resets_at) || null : null;
-async function fetchLimits(access) {
-  const r = await fetch(USAGE_URL, {
-    headers: { Authorization: `Bearer ${access}`, "anthropic-beta": "oauth-2025-04-20", Accept: "application/json" },
-    signal: AbortSignal.timeout(15e3)
-  });
-  if (r.status === 401 || r.status === 403) throw new Error("\u0432\u0445\u043E\u0434 \u0432 Claude \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber");
-  if (!r.ok) throw new Error(`Anthropic \u043E\u0442\u0432\u0435\u0442\u0438\u043B ${r.status}`);
-  const j = await r.json();
-  limits.five = { pct: pctOf(j.five_hour), resetAt: resetOf(j.five_hour) };
-  limits.week = { pct: pctOf(j.seven_day), resetAt: resetOf(j.seven_day) };
-  limits.at = Date.now();
-  limits.error = null;
-  void checkLimitAlerts();
-  return j;
-}
-function claudeCodeFiles() {
-  const dirs = [];
-  if (state.claudeCodePath) dirs.push(state.claudeCodePath);
-  if (process.env.CLAUDE_CONFIG_DIR) dirs.push(process.env.CLAUDE_CONFIG_DIR);
-  dirs.push(import_node_path.default.join(import_node_os.default.homedir(), ".claude"));
-  if (process.platform === "win32") for (const d of "CDEFGH") dirs.push(`${d}:\\.claude`);
-  return [...new Set(dirs)].map((d) => /\.json$/i.test(d) ? d : import_node_path.default.join(d, ".credentials.json"));
-}
-function readClaudeCode() {
-  for (const f of claudeCodeFiles()) {
-    let raw;
-    try {
-      raw = import_node_fs.default.readFileSync(f, "utf8");
-    } catch {
-      continue;
-    }
-    try {
-      const o = JSON.parse(raw).claudeAiOauth;
-      if (o && o.accessToken) return { file: f, access: o.accessToken, expires: toMs(o.expiresAt) || 0, plan: o.subscriptionType || null };
-    } catch {
-    }
-  }
-  return null;
-}
-function currentCred() {
-  if (state.useClaudeCode) {
-    const c = readClaudeCode();
-    limits.source = c ? c.file : null;
-    if (c) return c;
-  }
-  return claudeCred;
-}
-async function refreshLimits() {
-  const cred = currentCred();
-  if (!cred) {
-    if (state.useClaudeCode) limits.error = "\u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0432\u0445\u043E\u0434 Claude Code (.credentials.json) \u2014 \u0443\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u0430\u043F\u043A\u0443 .claude \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u044F";
-    return;
-  }
-  const prev = claudeCred;
-  claudeCred = cred;
-  try {
-    await refreshLimitsWith();
-  } finally {
-    if (state.useClaudeCode) claudeCred = prev;
-  }
-}
-async function refreshLimitsWith() {
-  if (!claudeCred) return;
-  if (claudeCred.expires && claudeCred.expires < Date.now() + 3e4) {
-    limits.error = state.useClaudeCode ? "\u0432\u0445\u043E\u0434 Claude Code \u0438\u0441\u0442\u0451\u043A \u2014 \u043E\u043D \u043E\u0431\u043D\u043E\u0432\u0438\u0442\u0441\u044F, \u043A\u043E\u0433\u0434\u0430 \u0430\u0433\u0435\u043D\u0442 Claude \u0441\u043D\u043E\u0432\u0430 \u043F\u043E\u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442" : "\u0432\u0445\u043E\u0434 \u0432 Claude \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber";
-    return;
-  }
-  try {
-    await fetchLimits(claudeCred.access);
-  } catch (e) {
-    limits.error = String(e.message || e);
-  }
-}
-setInterval(() => void refreshLimits(), 5 * 60 * 1e3);
-setTimeout(() => void refreshLimits(), 3e3);
-async function checkLimitAlerts() {
+var limitsApi = createLimits({
+  label: "Telegram",
+  settings: () => ({
+    useLocal: state.useLocalLogins ?? state.useClaudeCode ?? false,
+    claudePath: state.claudeCodePath || "",
+    codexPath: state.codexPath || ""
+  }),
+  onUpdate: (snap) => void checkLimitAlerts(snap)
+});
+limitsApi.start();
+async function checkLimitAlerts(snap) {
   if (!state.ownerId) return;
-  state.limitAlerts = state.limitAlerts || {};
-  for (const [key, name] of [
-    ["five", "5-\u0447\u0430\u0441\u043E\u0432\u043E\u0439 \u043B\u0438\u043C\u0438\u0442"],
-    ["week", "\u043D\u0435\u0434\u0435\u043B\u044C\u043D\u044B\u0439 \u043B\u0438\u043C\u0438\u0442"]
-  ]) {
-    const w = limits[key];
-    if (!w || w.pct === null) continue;
-    for (const level of [95, 80]) {
-      const mark = `${key}:${level}:${w.resetAt || ""}`;
-      if (w.pct >= level && !state.limitAlerts[mark]) {
-        state.limitAlerts[mark] = 1;
-        save();
-        await reply(state.ownerId, `${level >= 95 ? "\u{1F534}" : "\u{1F7E0}"} <b>Claude: ${name} \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D \u043D\u0430 ${w.pct}%</b>${w.resetAt ? `
-\u0421\u0431\u0440\u043E\u0441: ${fmtReset(w.resetAt)}` : ""}`).catch(() => {
-        });
-        break;
+  const sent = state.limitAlerts2 = state.limitAlerts2 || {};
+  delete state.limitAlerts;
+  let changed = false;
+  for (const p of PROVIDERS) {
+    const s = snap[p.key];
+    for (const [key, name] of [
+      ["five", "5-\u0447\u0430\u0441\u043E\u0432\u043E\u0439 \u043B\u0438\u043C\u0438\u0442"],
+      ["week", "\u043D\u0435\u0434\u0435\u043B\u044C\u043D\u044B\u0439 \u043B\u0438\u043C\u0438\u0442"]
+    ]) {
+      const w = s[key];
+      if (!w || w.pct === null) continue;
+      const id = `${p.key}:${key}`;
+      if (w.pct < 80) {
+        if (sent[id]) delete sent[id], changed = true;
+        continue;
       }
+      const level = w.pct >= 95 ? 95 : 80;
+      if ((sent[id] || 0) >= level) continue;
+      sent[id] = level;
+      changed = true;
+      if (!state.limitAlertsOn) continue;
+      const when = w.resetAt ? `
+\u0421\u0431\u0440\u043E\u0441: ${fmtResetLong(w.resetAt)}` : "";
+      await reply(state.ownerId, `${level >= 95 ? "\u{1F534}" : "\u{1F7E0}"} <b>${p.name}: ${name} \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D \u043D\u0430 ${w.pct}%</b>${when}`).catch(() => {
+      });
     }
   }
+  if (changed) save();
 }
-function fmtReset(ms) {
-  if (!ms) return "";
-  const d = new Date(ms);
-  const now = /* @__PURE__ */ new Date();
-  const hh = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  if (d.toDateString() === now.toDateString()) return `\u0441\u0435\u0433\u043E\u0434\u043D\u044F \u0432 ${hh}`;
-  const days = ["\u0432\u0441", "\u043F\u043D", "\u0432\u0442", "\u0441\u0440", "\u0447\u0442", "\u043F\u0442", "\u0441\u0431"];
-  return `${days[d.getDay()]} ${hh}`;
+function fmtResetLong(ms) {
+  const s = fmtReset(ms);
+  return /^\d/.test(s) ? `\u0441\u0435\u0433\u043E\u0434\u043D\u044F \u0432 ${s}` : s;
 }
 function limitsLines() {
-  if (!limits.at && !limits.error) return ["\u{1F4CA} \u041B\u0438\u043C\u0438\u0442\u044B: \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber, \u0447\u0442\u043E\u0431\u044B \u043E\u043D\u0438 \u043F\u043E\u044F\u0432\u0438\u043B\u0438\u0441\u044C"];
-  if (!limits.five && limits.error) return [`\u{1F4CA} \u041B\u0438\u043C\u0438\u0442\u044B: ${esc(limits.error)}`];
+  const snap = limitsApi.snapshot();
   const bar = (p) => {
     const n = Math.round((p || 0) / 10);
     return "\u25B0".repeat(n) + "\u25B1".repeat(10 - n);
   };
-  const row = (name, w) => w && w.pct !== null ? `${name} ${bar(w.pct)} ${w.pct}%${w.resetAt ? ` \xB7 \u0441\u0431\u0440\u043E\u0441 ${fmtReset(w.resetAt)}` : ""}` : "";
-  return ["\u{1F4CA} <b>\u041B\u0438\u043C\u0438\u0442\u044B Claude</b>", row("5 \u0447  ", limits.five), row("\u043D\u0435\u0434\u0435\u043B\u044F", limits.week)].filter(Boolean);
+  const row = (name, w) => w && w.pct !== null ? `${name} ${bar(w.pct)} ${w.pct}%${w.resetAt ? ` \xB7 \u0434\u043E ${fmtReset(w.resetAt)}` : ""}` : null;
+  const out = ["\u{1F4CA} <b>\u041B\u0438\u043C\u0438\u0442\u044B</b>"];
+  for (const p of PROVIDERS) {
+    const s = snap[p.key];
+    const rows = [row("5 \u0447   ", s.five), row("\u043D\u0435\u0434\u0435\u043B\u044F", s.week)].filter(Boolean);
+    out.push(`<b>${p.name}</b>`);
+    if (rows.length) out.push(...rows);
+    else out.push(`<i>${esc(s.error || "\u0437\u0430\u0433\u0440\u0443\u0436\u0430\u044E\u2026")}</i>`);
+  }
+  return out;
 }
-async function onQuota(body) {
-  const req = readQuotaProviderRequest(body);
-  if (!req) return null;
-  const creds = req.input.credentials || {};
-  let oauth = CLAUDE_PROVIDERS.map((p) => creds[p]).find((c) => c && c.type === "oauth" && c.access);
-  limits.received = Object.entries(creds).map(([id, c]) => `${id}: ${c && c.type ? c.type : "?"} [${Object.keys(c || {}).filter((k2) => k2 !== "type").join(", ")}]`);
-  if (!oauth && state.useClaudeCode) {
-    const c = readClaudeCode();
-    if (c) oauth = { access: c.access, expires: c.expires };
-  }
-  if (!oauth) {
-    const hasKey = CLAUDE_PROVIDERS.some((p) => creds[p] && creds[p].type === "api" && creds[p].key);
-    const err = hasKey ? "Claude \u0432 OpenCode \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D \u043F\u043E API-\u043A\u043B\u044E\u0447\u0443 \u2014 \u0443 \u043A\u043B\u044E\u0447\u0430 \u043D\u0435\u0442 \u043B\u0438\u043C\u0438\u0442\u043E\u0432 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438. \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \xAB\u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code\xBB \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 Telegram." : "OpenCode \u043D\u0435 \u0445\u0440\u0430\u043D\u0438\u0442 \u0432\u0445\u043E\u0434 \u0432 Claude \u043F\u043E \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0435. \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \xAB\u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code\xBB \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 Telegram.";
-    limits.error = err;
-    return { ok: true, data: { ok: false, configured: true, error: err, usage: null } };
-  }
-  if (!state.useClaudeCode) claudeCred = { access: oauth.access, expires: oauth.expires || 0 };
-  try {
-    await fetchLimits(oauth.access);
-  } catch (e) {
-    limits.error = String(e.message || e);
-    return { ok: true, data: { ok: false, configured: true, error: limits.error, usage: null } };
-  }
-  const win = (w, seconds) => ({ usedPercent: w.pct, windowSeconds: seconds, resetAt: w.resetAt });
-  return {
-    ok: true,
-    data: { ok: true, configured: true, planLabel: "Claude (\u0447\u0435\u0440\u0435\u0437 Telegram)", usage: { windows: { "5h": win(limits.five, 18e3), weekly: win(limits.week, 604800) } } }
-  };
+function onQuota(body) {
+  return limitsApi.handleQuota(body);
 }
 var readBody = (req) => new Promise((resolve) => {
   let b = "";
@@ -1545,12 +1645,13 @@ var server = import_node_http.default.createServer(async (req, res) => {
     }
     if (url.pathname === "/limits" && req.method === "POST") {
       const b = JSON.parse(await readBody(req) || "{}");
-      state.useClaudeCode = !!b.useClaudeCode;
-      state.claudeCodePath = String(b.path || "").trim().replace(/^"|"$/g, "");
+      state.useLocalLogins = !!b.useLocal;
+      delete state.useClaudeCode;
+      state.claudeCodePath = String(b.claudePath || "").trim().replace(/^"|"$/g, "");
+      state.codexPath = String(b.codexPath || "").trim().replace(/^"|"$/g, "");
+      if (typeof b.alerts === "boolean") state.limitAlertsOn = b.alerts;
       save();
-      limits.error = null;
-      limits.source = null;
-      await refreshLimits();
+      await limitsApi.refresh();
       return send(200, publicStatus());
     }
     if (url.pathname === "/status") return send(200, publicStatus());

@@ -13,7 +13,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { createServiceHost, readQuotaProviderRequest, readSessionEventRequest } from '@openchamber/sdk';
+import { createServiceHost, readSessionEventRequest } from '@openchamber/sdk';
+import { createLimits, fmtReset, PROVIDERS } from './limits.js';
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
@@ -1180,191 +1181,88 @@ function publicStatus() {
     error: status.lastError || null,
     polling: status.polling,
     opencode: !!OC,
-    limits: limits.five ? { five: limits.five.pct, week: limits.week && limits.week.pct } : null,
-    limitsError: limits.error,
-    limitsAt: limits.at || null,
-    useClaudeCode: !!state.useClaudeCode,
+    limits: limitsApi.snapshot(),
+    useLocalLogins: !!(state.useLocalLogins ?? state.useClaudeCode),
     claudeCodePath: state.claudeCodePath || '',
-    claudeCodeFile: limits.source || null,
-    quotaReceived: limits.received || null,
+    codexPath: state.codexPath || '',
+    limitAlertsOn: !!state.limitAlertsOn,
   };
 }
 
-// ───────────────────────── лимиты Claude ─────────────────────────
-//
-// OpenChamber, обновляя страницу «Использование», передаёт службе вход в Claude, который он хранит
-// (только на этом компьютере). Служба спрашивает у Anthropic остаток лимитов и отдаёт цифры
-// и OpenChamber (карточка), и боту. Сам вход хранится только в памяти и никуда, кроме Anthropic, не уходит.
+// ───────────────────────── лимиты Claude и ChatGPT ─────────────────────────
+// Вся работа — в src/limits.js (общий модуль с «Офисом агентов»).
 
-const CLAUDE_PROVIDERS = ['anthropic', 'claude-agent', 'claude-code'];
-const USAGE_URL = process.env.ANTHROPIC_USAGE_URL || 'https://api.anthropic.com/api/oauth/usage';
-let claudeCred = null; // { access, expires }
-const limits = { at: 0, five: null, week: null, error: null };
+const limitsApi = createLimits({
+  label: 'Telegram',
+  settings: () => ({
+    useLocal: state.useLocalLogins ?? state.useClaudeCode ?? false,
+    claudePath: state.claudeCodePath || '',
+    codexPath: state.codexPath || '',
+  }),
+  onUpdate: (snap) => void checkLimitAlerts(snap),
+});
+limitsApi.start();
 
-const pctOf = (w) => (w && typeof w.utilization === 'number' ? Math.round(w.utilization) : null);
-const resetOf = (w) => (w && w.resets_at ? toMs(w.resets_at) || null : null);
-
-async function fetchLimits(access) {
-  const r = await fetch(USAGE_URL, {
-    headers: { Authorization: `Bearer ${access}`, 'anthropic-beta': 'oauth-2025-04-20', Accept: 'application/json' },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (r.status === 401 || r.status === 403) throw new Error('вход в Claude устарел — откройте «Использование» в OpenChamber');
-  if (!r.ok) throw new Error(`Anthropic ответил ${r.status}`);
-  const j = await r.json();
-  limits.five = { pct: pctOf(j.five_hour), resetAt: resetOf(j.five_hour) };
-  limits.week = { pct: pctOf(j.seven_day), resetAt: resetOf(j.seven_day) };
-  limits.at = Date.now();
-  limits.error = null;
-  void checkLimitAlerts();
-  return j;
-}
-
-// ── второй источник: вход Claude Code на этом компьютере (файл .credentials.json) ──
-// Включается в панели расширения. Файл только читается: обновляет вход сам Claude Code.
-function claudeCodeFiles() {
-  const dirs = [];
-  if (state.claudeCodePath) dirs.push(state.claudeCodePath);
-  if (process.env.CLAUDE_CONFIG_DIR) dirs.push(process.env.CLAUDE_CONFIG_DIR);
-  dirs.push(path.join(os.homedir(), '.claude'));
-  if (process.platform === 'win32') for (const d of 'CDEFGH') dirs.push(`${d}:\\.claude`);
-  return [...new Set(dirs)].map((d) => (/\.json$/i.test(d) ? d : path.join(d, '.credentials.json')));
-}
-
-function readClaudeCode() {
-  for (const f of claudeCodeFiles()) {
-    let raw;
-    try {
-      raw = fs.readFileSync(f, 'utf8');
-    } catch {
-      continue;
-    }
-    try {
-      const o = JSON.parse(raw).claudeAiOauth;
-      if (o && o.accessToken) return { file: f, access: o.accessToken, expires: toMs(o.expiresAt) || 0, plan: o.subscriptionType || null };
-    } catch {
-      /* битый файл — ищем дальше */
-    }
-  }
-  return null;
-}
-
-/** Откуда брать вход: из OpenCode (через «Использование») или из Claude Code. */
-function currentCred() {
-  if (state.useClaudeCode) {
-    const c = readClaudeCode();
-    limits.source = c ? c.file : null;
-    if (c) return c;
-  }
-  return claudeCred;
-}
-
-async function refreshLimits() {
-  const cred = currentCred();
-  if (!cred) {
-    if (state.useClaudeCode) limits.error = 'не найден вход Claude Code (.credentials.json) — укажите папку .claude в панели расширения';
-    return;
-  }
-  const prev = claudeCred;
-  claudeCred = cred;
-  try {
-    await refreshLimitsWith();
-  } finally {
-    if (state.useClaudeCode) claudeCred = prev;
-  }
-}
-
-async function refreshLimitsWith() {
-  if (!claudeCred) return;
-  if (claudeCred.expires && claudeCred.expires < Date.now() + 30000) {
-    limits.error = state.useClaudeCode
-      ? 'вход Claude Code истёк — он обновится, когда агент Claude снова поработает'
-      : 'вход в Claude устарел — откройте «Использование» в OpenChamber';
-    return;
-  }
-  try {
-    await fetchLimits(claudeCred.access);
-  } catch (e) {
-    limits.error = String(e.message || e);
-  }
-}
-setInterval(() => void refreshLimits(), 5 * 60 * 1000);
-setTimeout(() => void refreshLimits(), 3000);
-
-/** Предупреждения в Telegram: 80% и 95% каждого окна (один раз до его сброса). */
-async function checkLimitAlerts() {
+/**
+ * Предупреждения в Telegram — только если включены в панели (по умолчанию выключены).
+ * На каждый лимит — одно сообщение на уровень (80%, затем 95%); снова — только после сброса лимита
+ * (когда процент упал ниже 80%). Время сброса в ключ не входит: оно у сервера «плавает».
+ */
+async function checkLimitAlerts(snap) {
   if (!state.ownerId) return;
-  state.limitAlerts = state.limitAlerts || {};
-  for (const [key, name] of [
-    ['five', '5-часовой лимит'],
-    ['week', 'недельный лимит'],
-  ]) {
-    const w = limits[key];
-    if (!w || w.pct === null) continue;
-    for (const level of [95, 80]) {
-      const mark = `${key}:${level}:${w.resetAt || ''}`;
-      if (w.pct >= level && !state.limitAlerts[mark]) {
-        state.limitAlerts[mark] = 1;
-        save();
-        await reply(state.ownerId, `${level >= 95 ? '🔴' : '🟠'} <b>Claude: ${name} использован на ${w.pct}%</b>${w.resetAt ? `\nСброс: ${fmtReset(w.resetAt)}` : ''}`).catch(() => {});
-        break;
+  const sent = (state.limitAlerts2 = state.limitAlerts2 || {});
+  delete state.limitAlerts;
+  let changed = false;
+  for (const p of PROVIDERS) {
+    const s = snap[p.key];
+    for (const [key, name] of [
+      ['five', '5-часовой лимит'],
+      ['week', 'недельный лимит'],
+    ]) {
+      const w = s[key];
+      if (!w || w.pct === null) continue;
+      const id = `${p.key}:${key}`;
+      if (w.pct < 80) {
+        if (sent[id]) (delete sent[id], (changed = true));
+        continue;
       }
+      const level = w.pct >= 95 ? 95 : 80;
+      if ((sent[id] || 0) >= level) continue;
+      sent[id] = level;
+      changed = true;
+      if (!state.limitAlertsOn) continue; // выключено — только запоминаем, чтобы не прислать задним числом
+      const when = w.resetAt ? `\nСброс: ${fmtResetLong(w.resetAt)}` : '';
+      await reply(state.ownerId, `${level >= 95 ? '🔴' : '🟠'} <b>${p.name}: ${name} использован на ${w.pct}%</b>${when}`).catch(() => {});
     }
   }
+  if (changed) save();
 }
 
-function fmtReset(ms) {
-  if (!ms) return '';
-  const d = new Date(ms);
-  const now = new Date();
-  const hh = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  if (d.toDateString() === now.toDateString()) return `сегодня в ${hh}`;
-  const days = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
-  return `${days[d.getDay()]} ${hh}`;
+function fmtResetLong(ms) {
+  const s = fmtReset(ms);
+  return /^\d/.test(s) ? `сегодня в ${s}` : s;
 }
 
 function limitsLines() {
-  if (!limits.at && !limits.error) return ['📊 Лимиты: откройте «Использование» в OpenChamber, чтобы они появились'];
-  if (!limits.five && limits.error) return [`📊 Лимиты: ${esc(limits.error)}`];
+  const snap = limitsApi.snapshot();
   const bar = (p) => {
     const n = Math.round((p || 0) / 10);
     return '▰'.repeat(n) + '▱'.repeat(10 - n);
   };
-  const row = (name, w) => (w && w.pct !== null ? `${name} ${bar(w.pct)} ${w.pct}%${w.resetAt ? ` · сброс ${fmtReset(w.resetAt)}` : ''}` : '');
-  return ['📊 <b>Лимиты Claude</b>', row('5 ч  ', limits.five), row('неделя', limits.week)].filter(Boolean);
+  const row = (name, w) => (w && w.pct !== null ? `${name} ${bar(w.pct)} ${w.pct}%${w.resetAt ? ` · до ${fmtReset(w.resetAt)}` : ''}` : null);
+  const out = ['📊 <b>Лимиты</b>'];
+  for (const p of PROVIDERS) {
+    const s = snap[p.key];
+    const rows = [row('5 ч   ', s.five), row('неделя', s.week)].filter(Boolean);
+    out.push(`<b>${p.name}</b>`);
+    if (rows.length) out.push(...rows);
+    else out.push(`<i>${esc(s.error || 'загружаю…')}</i>`);
+  }
+  return out;
 }
 
-async function onQuota(body) {
-  const req = readQuotaProviderRequest(body);
-  if (!req) return null;
-  const creds = req.input.credentials || {};
-  let oauth = CLAUDE_PROVIDERS.map((p) => creds[p]).find((c) => c && c.type === 'oauth' && c.access);
-  // что пришло — без самих секретов, только вид и имена полей
-  limits.received = Object.entries(creds).map(([id, c]) => `${id}: ${c && c.type ? c.type : '?'} [${Object.keys(c || {}).filter((k) => k !== 'type').join(', ')}]`);
-  if (!oauth && state.useClaudeCode) {
-    const c = readClaudeCode();
-    if (c) oauth = { access: c.access, expires: c.expires };
-  }
-  if (!oauth) {
-    const hasKey = CLAUDE_PROVIDERS.some((p) => creds[p] && creds[p].type === 'api' && creds[p].key);
-    const err = hasKey
-      ? 'Claude в OpenCode подключён по API-ключу — у ключа нет лимитов подписки. Включите «Брать вход из Claude Code» в панели Telegram.'
-      : 'OpenCode не хранит вход в Claude по подписке. Включите «Брать вход из Claude Code» в панели Telegram.';
-    limits.error = err;
-    return { ok: true, data: { ok: false, configured: true, error: err, usage: null } };
-  }
-  if (!state.useClaudeCode) claudeCred = { access: oauth.access, expires: oauth.expires || 0 };
-  try {
-    await fetchLimits(oauth.access);
-  } catch (e) {
-    limits.error = String(e.message || e);
-    return { ok: true, data: { ok: false, configured: true, error: limits.error, usage: null } };
-  }
-  const win = (w, seconds) => ({ usedPercent: w.pct, windowSeconds: seconds, resetAt: w.resetAt });
-  return {
-    ok: true,
-    data: { ok: true, configured: true, planLabel: 'Claude (через Telegram)', usage: { windows: { '5h': win(limits.five, 18000), weekly: win(limits.week, 604800) } } },
-  };
+function onQuota(body) {
+  return limitsApi.handleQuota(body);
 }
 
 // ───────────────────────── HTTP для OpenChamber и панели ─────────────────────────
@@ -1402,12 +1300,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/limits' && req.method === 'POST') {
       const b = JSON.parse((await readBody(req)) || '{}');
-      state.useClaudeCode = !!b.useClaudeCode;
-      state.claudeCodePath = String(b.path || '').trim().replace(/^"|"$/g, '');
+      state.useLocalLogins = !!b.useLocal;
+      delete state.useClaudeCode;
+      state.claudeCodePath = String(b.claudePath || '').trim().replace(/^"|"$/g, '');
+      state.codexPath = String(b.codexPath || '').trim().replace(/^"|"$/g, '');
+      if (typeof b.alerts === 'boolean') state.limitAlertsOn = b.alerts;
       save();
-      limits.error = null;
-      limits.source = null;
-      await refreshLimits();
+      await limitsApi.refresh();
       return send(200, publicStatus());
     }
     if (url.pathname === '/status') return send(200, publicStatus());

@@ -1,6 +1,6 @@
 {
   "name": "openchamber-telegram",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "Telegram для OpenChamber: выбираете проект и пишете руководителю прямо из Telegram",
   "license": "MIT",
@@ -46,7 +46,10 @@
         "providers": [
           "anthropic",
           "claude-agent",
-          "claude-code"
+          "claude-code",
+          "openai",
+          "codex",
+          "chatgpt"
         ]
       }
     }
