@@ -12,7 +12,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { createServiceHost, readSessionEventRequest } from '@openchamber/sdk';
+import { createServiceHost, readQuotaProviderRequest, readSessionEventRequest } from '@openchamber/sdk';
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
@@ -415,6 +415,7 @@ async function screenHome() {
   } else {
     lines.push('💬 Задач пока нет — напишите сообщение, и руководитель начнёт новую.');
   }
+  lines.push('', ...limitsLines());
   const pending = openAsks();
   if (pending.length) lines.push('', `❗ Ждут вашего ответа: <b>${pending.length}</b>`);
   lines.push('', '<i>Чтобы написать — просто отправьте сообщение.</i>');
@@ -1178,6 +1179,121 @@ function publicStatus() {
     error: status.lastError || null,
     polling: status.polling,
     opencode: !!OC,
+    limits: limits.five ? { five: limits.five.pct, week: limits.week && limits.week.pct } : null,
+    limitsError: limits.error,
+  };
+}
+
+// ───────────────────────── лимиты Claude ─────────────────────────
+//
+// OpenChamber, обновляя страницу «Использование», передаёт службе вход в Claude, который он хранит
+// (только на этом компьютере). Служба спрашивает у Anthropic остаток лимитов и отдаёт цифры
+// и OpenChamber (карточка), и боту. Сам вход хранится только в памяти и никуда, кроме Anthropic, не уходит.
+
+const CLAUDE_PROVIDERS = ['anthropic', 'claude-agent', 'claude-code'];
+const USAGE_URL = process.env.ANTHROPIC_USAGE_URL || 'https://api.anthropic.com/api/oauth/usage';
+let claudeCred = null; // { access, expires }
+const limits = { at: 0, five: null, week: null, error: null };
+
+const pctOf = (w) => (w && typeof w.utilization === 'number' ? Math.round(w.utilization) : null);
+const resetOf = (w) => (w && w.resets_at ? toMs(w.resets_at) || null : null);
+
+async function fetchLimits(access) {
+  const r = await fetch(USAGE_URL, {
+    headers: { Authorization: `Bearer ${access}`, 'anthropic-beta': 'oauth-2025-04-20', Accept: 'application/json' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (r.status === 401 || r.status === 403) throw new Error('вход в Claude устарел — откройте «Использование» в OpenChamber');
+  if (!r.ok) throw new Error(`Anthropic ответил ${r.status}`);
+  const j = await r.json();
+  limits.five = { pct: pctOf(j.five_hour), resetAt: resetOf(j.five_hour) };
+  limits.week = { pct: pctOf(j.seven_day), resetAt: resetOf(j.seven_day) };
+  limits.at = Date.now();
+  limits.error = null;
+  void checkLimitAlerts();
+  return j;
+}
+
+async function refreshLimits() {
+  if (!claudeCred) return;
+  if (claudeCred.expires && claudeCred.expires < Date.now() + 30000) {
+    limits.error = 'вход в Claude устарел — откройте «Использование» в OpenChamber';
+    return;
+  }
+  try {
+    await fetchLimits(claudeCred.access);
+  } catch (e) {
+    limits.error = String(e.message || e);
+  }
+}
+setInterval(() => void refreshLimits(), 5 * 60 * 1000);
+
+/** Предупреждения в Telegram: 80% и 95% каждого окна (один раз до его сброса). */
+async function checkLimitAlerts() {
+  if (!state.ownerId) return;
+  state.limitAlerts = state.limitAlerts || {};
+  for (const [key, name] of [
+    ['five', '5-часовой лимит'],
+    ['week', 'недельный лимит'],
+  ]) {
+    const w = limits[key];
+    if (!w || w.pct === null) continue;
+    for (const level of [95, 80]) {
+      const mark = `${key}:${level}:${w.resetAt || ''}`;
+      if (w.pct >= level && !state.limitAlerts[mark]) {
+        state.limitAlerts[mark] = 1;
+        save();
+        await reply(state.ownerId, `${level >= 95 ? '🔴' : '🟠'} <b>Claude: ${name} использован на ${w.pct}%</b>${w.resetAt ? `\nСброс: ${fmtReset(w.resetAt)}` : ''}`).catch(() => {});
+        break;
+      }
+    }
+  }
+}
+
+function fmtReset(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const now = new Date();
+  const hh = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  if (d.toDateString() === now.toDateString()) return `сегодня в ${hh}`;
+  const days = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+  return `${days[d.getDay()]} ${hh}`;
+}
+
+function limitsLines() {
+  if (!limits.at && !limits.error) return ['📊 Лимиты: откройте «Использование» в OpenChamber, чтобы они появились'];
+  if (!limits.five && limits.error) return [`📊 Лимиты: ${esc(limits.error)}`];
+  const bar = (p) => {
+    const n = Math.round((p || 0) / 10);
+    return '▰'.repeat(n) + '▱'.repeat(10 - n);
+  };
+  const row = (name, w) => (w && w.pct !== null ? `${name} ${bar(w.pct)} ${w.pct}%${w.resetAt ? ` · сброс ${fmtReset(w.resetAt)}` : ''}` : '');
+  return ['📊 <b>Лимиты Claude</b>', row('5 ч  ', limits.five), row('неделя', limits.week)].filter(Boolean);
+}
+
+async function onQuota(body) {
+  const req = readQuotaProviderRequest(body);
+  if (!req) return null;
+  const creds = req.input.credentials || {};
+  const oauth = CLAUDE_PROVIDERS.map((p) => creds[p]).find((c) => c && c.type === 'oauth' && c.access);
+  if (!oauth) {
+    const hasKey = CLAUDE_PROVIDERS.some((p) => creds[p] && creds[p].type === 'api');
+    return {
+      ok: true,
+      data: { ok: false, configured: true, error: hasKey ? 'Claude подключён по API-ключу — у ключа нет лимитов подписки' : 'Нет входа в Claude по подписке', usage: null },
+    };
+  }
+  claudeCred = { access: oauth.access, expires: oauth.expires || 0 };
+  try {
+    await fetchLimits(oauth.access);
+  } catch (e) {
+    limits.error = String(e.message || e);
+    return { ok: true, data: { ok: false, configured: true, error: limits.error, usage: null } };
+  }
+  const win = (w, seconds) => ({ usedPercent: w.pct, windowSeconds: seconds, resetAt: w.resetAt });
+  return {
+    ok: true,
+    data: { ok: true, configured: true, planLabel: 'Claude (через Telegram)', usage: { windows: { '5h': win(limits.five, 18000), weekly: win(limits.week, 604800) } } },
   };
 }
 
@@ -1208,6 +1324,11 @@ const server = http.createServer(async (req, res) => {
       send(200, { ok: true }); // отвечаем сразу, Telegram может быть медленным
       onSessionEvent(ev).catch((e) => log('событие', e));
       return;
+    }
+    if (url.pathname === '/quota' && req.method === 'POST') {
+      const result = await onQuota(await readBody(req));
+      if (!result) return send(400, { ok: false, error: { message: 'bad request' } });
+      return send(200, result);
     }
     if (url.pathname === '/status') return send(200, publicStatus());
     if (url.pathname === '/projects' && req.method === 'POST') {

@@ -290,7 +290,38 @@ var CONTROL_ACTIONS = new Set(BROWSER_CONTROL_ACTIONS);
 var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 6e4;
 var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 6e4;
 var TRACKER_PROVIDER_IDLE_MS = 10 * 6e4;
+var QUOTA_PROVIDER_WIRE_VERSION = 1;
+var QUOTA_PROVIDER_METHODS = ["usage.read"];
 var QUOTA_PROVIDER_IDLE_MS = 10 * 6e4;
+var isQuotaProviderMethod = (value) => QUOTA_PROVIDER_METHODS.some((method) => method === value);
+var readQuotaProviderRequest = (body) => {
+  let wire;
+  try {
+    const parsed = JSON.parse(body);
+    if (Object(parsed) !== parsed || parsed === null)
+      return null;
+    wire = parsed;
+  } catch {
+    return null;
+  }
+  const { v, requestId, method, provider, input } = wire;
+  if (v !== QUOTA_PROVIDER_WIRE_VERSION)
+    return null;
+  if (String(requestId) !== requestId || requestId.length === 0)
+    return null;
+  if (String(provider) !== provider || provider.length === 0)
+    return null;
+  if (String(method) !== method || !isQuotaProviderMethod(method))
+    return null;
+  if (Object(input) !== input || input === null || input === void 0 || Array.isArray(input))
+    return null;
+  const { credentials } = input;
+  if (Object(credentials) !== credentials || credentials === null || Array.isArray(credentials))
+    return null;
+  if (Object.values(Object(credentials)).some((credential) => Object(credential) !== credential || credential === null || Array.isArray(credential)))
+    return null;
+  return { v: QUOTA_PROVIDER_WIRE_VERSION, requestId, method, provider, input: { credentials } };
+};
 
 // ../node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
@@ -618,6 +649,7 @@ async function screenHome() {
   } else {
     lines.push("\u{1F4AC} \u0417\u0430\u0434\u0430\u0447 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435, \u0438 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044C \u043D\u0430\u0447\u043D\u0451\u0442 \u043D\u043E\u0432\u0443\u044E.");
   }
+  lines.push("", ...limitsLines());
   const pending = openAsks();
   if (pending.length) lines.push("", `\u2757 \u0416\u0434\u0443\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430: <b>${pending.length}</b>`);
   lines.push("", "<i>\u0427\u0442\u043E\u0431\u044B \u043D\u0430\u043F\u0438\u0441\u0430\u0442\u044C \u2014 \u043F\u0440\u043E\u0441\u0442\u043E \u043E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435.</i>");
@@ -1320,7 +1352,109 @@ function publicStatus() {
     project: state.project ? state.project.name : null,
     error: status.lastError || null,
     polling: status.polling,
-    opencode: !!OC
+    opencode: !!OC,
+    limits: limits.five ? { five: limits.five.pct, week: limits.week && limits.week.pct } : null,
+    limitsError: limits.error
+  };
+}
+var CLAUDE_PROVIDERS = ["anthropic", "claude-agent", "claude-code"];
+var USAGE_URL = process.env.ANTHROPIC_USAGE_URL || "https://api.anthropic.com/api/oauth/usage";
+var claudeCred = null;
+var limits = { at: 0, five: null, week: null, error: null };
+var pctOf = (w) => w && typeof w.utilization === "number" ? Math.round(w.utilization) : null;
+var resetOf = (w) => w && w.resets_at ? toMs(w.resets_at) || null : null;
+async function fetchLimits(access) {
+  const r = await fetch(USAGE_URL, {
+    headers: { Authorization: `Bearer ${access}`, "anthropic-beta": "oauth-2025-04-20", Accept: "application/json" },
+    signal: AbortSignal.timeout(15e3)
+  });
+  if (r.status === 401 || r.status === 403) throw new Error("\u0432\u0445\u043E\u0434 \u0432 Claude \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber");
+  if (!r.ok) throw new Error(`Anthropic \u043E\u0442\u0432\u0435\u0442\u0438\u043B ${r.status}`);
+  const j = await r.json();
+  limits.five = { pct: pctOf(j.five_hour), resetAt: resetOf(j.five_hour) };
+  limits.week = { pct: pctOf(j.seven_day), resetAt: resetOf(j.seven_day) };
+  limits.at = Date.now();
+  limits.error = null;
+  void checkLimitAlerts();
+  return j;
+}
+async function refreshLimits() {
+  if (!claudeCred) return;
+  if (claudeCred.expires && claudeCred.expires < Date.now() + 3e4) {
+    limits.error = "\u0432\u0445\u043E\u0434 \u0432 Claude \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber";
+    return;
+  }
+  try {
+    await fetchLimits(claudeCred.access);
+  } catch (e) {
+    limits.error = String(e.message || e);
+  }
+}
+setInterval(() => void refreshLimits(), 5 * 60 * 1e3);
+async function checkLimitAlerts() {
+  if (!state.ownerId) return;
+  state.limitAlerts = state.limitAlerts || {};
+  for (const [key, name] of [
+    ["five", "5-\u0447\u0430\u0441\u043E\u0432\u043E\u0439 \u043B\u0438\u043C\u0438\u0442"],
+    ["week", "\u043D\u0435\u0434\u0435\u043B\u044C\u043D\u044B\u0439 \u043B\u0438\u043C\u0438\u0442"]
+  ]) {
+    const w = limits[key];
+    if (!w || w.pct === null) continue;
+    for (const level of [95, 80]) {
+      const mark = `${key}:${level}:${w.resetAt || ""}`;
+      if (w.pct >= level && !state.limitAlerts[mark]) {
+        state.limitAlerts[mark] = 1;
+        save();
+        await reply(state.ownerId, `${level >= 95 ? "\u{1F534}" : "\u{1F7E0}"} <b>Claude: ${name} \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D \u043D\u0430 ${w.pct}%</b>${w.resetAt ? `
+\u0421\u0431\u0440\u043E\u0441: ${fmtReset(w.resetAt)}` : ""}`).catch(() => {
+        });
+        break;
+      }
+    }
+  }
+}
+function fmtReset(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const now = /* @__PURE__ */ new Date();
+  const hh = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === now.toDateString()) return `\u0441\u0435\u0433\u043E\u0434\u043D\u044F \u0432 ${hh}`;
+  const days = ["\u0432\u0441", "\u043F\u043D", "\u0432\u0442", "\u0441\u0440", "\u0447\u0442", "\u043F\u0442", "\u0441\u0431"];
+  return `${days[d.getDay()]} ${hh}`;
+}
+function limitsLines() {
+  if (!limits.at && !limits.error) return ["\u{1F4CA} \u041B\u0438\u043C\u0438\u0442\u044B: \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber, \u0447\u0442\u043E\u0431\u044B \u043E\u043D\u0438 \u043F\u043E\u044F\u0432\u0438\u043B\u0438\u0441\u044C"];
+  if (!limits.five && limits.error) return [`\u{1F4CA} \u041B\u0438\u043C\u0438\u0442\u044B: ${esc(limits.error)}`];
+  const bar = (p) => {
+    const n = Math.round((p || 0) / 10);
+    return "\u25B0".repeat(n) + "\u25B1".repeat(10 - n);
+  };
+  const row = (name, w) => w && w.pct !== null ? `${name} ${bar(w.pct)} ${w.pct}%${w.resetAt ? ` \xB7 \u0441\u0431\u0440\u043E\u0441 ${fmtReset(w.resetAt)}` : ""}` : "";
+  return ["\u{1F4CA} <b>\u041B\u0438\u043C\u0438\u0442\u044B Claude</b>", row("5 \u0447  ", limits.five), row("\u043D\u0435\u0434\u0435\u043B\u044F", limits.week)].filter(Boolean);
+}
+async function onQuota(body) {
+  const req = readQuotaProviderRequest(body);
+  if (!req) return null;
+  const creds = req.input.credentials || {};
+  const oauth = CLAUDE_PROVIDERS.map((p) => creds[p]).find((c) => c && c.type === "oauth" && c.access);
+  if (!oauth) {
+    const hasKey = CLAUDE_PROVIDERS.some((p) => creds[p] && creds[p].type === "api");
+    return {
+      ok: true,
+      data: { ok: false, configured: true, error: hasKey ? "Claude \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D \u043F\u043E API-\u043A\u043B\u044E\u0447\u0443 \u2014 \u0443 \u043A\u043B\u044E\u0447\u0430 \u043D\u0435\u0442 \u043B\u0438\u043C\u0438\u0442\u043E\u0432 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438" : "\u041D\u0435\u0442 \u0432\u0445\u043E\u0434\u0430 \u0432 Claude \u043F\u043E \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0435", usage: null }
+    };
+  }
+  claudeCred = { access: oauth.access, expires: oauth.expires || 0 };
+  try {
+    await fetchLimits(oauth.access);
+  } catch (e) {
+    limits.error = String(e.message || e);
+    return { ok: true, data: { ok: false, configured: true, error: limits.error, usage: null } };
+  }
+  const win = (w, seconds) => ({ usedPercent: w.pct, windowSeconds: seconds, resetAt: w.resetAt });
+  return {
+    ok: true,
+    data: { ok: true, configured: true, planLabel: "Claude (\u0447\u0435\u0440\u0435\u0437 Telegram)", usage: { windows: { "5h": win(limits.five, 18e3), weekly: win(limits.week, 604800) } } }
   };
 }
 var readBody = (req) => new Promise((resolve) => {
@@ -1346,6 +1480,11 @@ var server = import_node_http.default.createServer(async (req, res) => {
       send(200, { ok: true });
       onSessionEvent(ev).catch((e) => log("\u0441\u043E\u0431\u044B\u0442\u0438\u0435", e));
       return;
+    }
+    if (url.pathname === "/quota" && req.method === "POST") {
+      const result = await onQuota(await readBody(req));
+      if (!result) return send(400, { ok: false, error: { message: "bad request" } });
+      return send(200, result);
     }
     if (url.pathname === "/status") return send(200, publicStatus());
     if (url.pathname === "/projects" && req.method === "POST") {
