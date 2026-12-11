@@ -115,6 +115,24 @@ function chunks(text, max = TG_TEXT_MAX) {
  * Отправить владельцу. html — готовый заголовок, body — текст агента (markdown → оформление Telegram).
  * Длинный ответ сворачивается в раскрывающуюся цитату, очень длинный — делится на сообщения.
  */
+// ── «Не беспокоить»: автоматические сообщения (ответы, вопросы, ошибки, лимиты) не приходят ──
+const muted = () => state.muteUntil === -1 || (state.muteUntil || 0) > Date.now();
+function muteLabel() {
+  if (state.muteUntil === -1) return 'пока не включите';
+  const d = new Date(state.muteUntil);
+  const hh = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return d.toDateString() === new Date().toDateString() ? `до ${hh}` : `до завтра ${hh}`;
+}
+function countMissed() {
+  state.missed = (state.missed || 0) + 1;
+  save();
+}
+/** Автоматическое уведомление: при «Не беспокоить» не отправляется, только считается. */
+async function notify(args) {
+  if (muted()) return countMissed();
+  return sendOwner(args);
+}
+
 async function sendOwner({ html = '', body = '', buttons = null, sessionId = null, markdown = false }) {
   if (!state.ownerId) return null;
   const parts = chunks(body, TG_TEXT_MAX - html.length - 400);
@@ -323,6 +341,8 @@ const HELP = [
   '',
   'Ответы руководителя, вопросы и запросы разрешений приходят сами.',
   'Под каждым ответом есть кнопка «💬 Ответить» — следующий текст уйдёт в эту задачу.',
+  '🔕 <b>Не беспокоить</b> — кнопка в меню или /mute: бот перестанет присылать сообщения сам (на час, до утра или пока не включите). /unmute — включить.',
+  '📊 Напишите «лимит» — пришлю остаток лимитов Claude и ChatGPT.',
 ].join('\n');
 
 const STATUS_RU = { busy: '⚙️ работает', idle: '☕ свободен', waiting: '❓ ждёт вашего ответа' };
@@ -400,8 +420,12 @@ const openAsks = () => {
 async function screenHome() {
   if (!state.project) {
     return {
-      text: '🏠 <b>Главное меню</b>\n\nСначала выберите проект — дальше всё общение идёт с его руководителем.',
-      rows: [[{ text: '📁 Выбрать проект', callback_data: 'nav:proj' }], [{ text: '❔ Как пользоваться', callback_data: 'nav:help' }]],
+      text: '🏠 <b>Главное меню</b>\n\nСначала выберите проект — дальше всё общение идёт с его руководителем.' + (muted() ? `\n\n🔕 Уведомления выключены ${muteLabel()}` : ''),
+      rows: [
+        [{ text: '📁 Выбрать проект', callback_data: 'nav:proj' }],
+        [muted() ? { text: '🔔 Включить уведомления', callback_data: 'act:unmute' } : { text: '🔕 Не беспокоить', callback_data: 'nav:mute' }],
+        [{ text: '❔ Как пользоваться', callback_data: 'nav:help' }],
+      ],
     };
   }
   const t = await currentTarget();
@@ -418,6 +442,7 @@ async function screenHome() {
     lines.push('💬 Задач пока нет — напишите сообщение, и руководитель начнёт новую.');
   }
   lines.push('', ...limitsLines());
+  if (muted()) lines.push('', `🔕 Уведомления выключены ${muteLabel()}${state.missed ? ` · пропущено: ${state.missed}` : ''}`);
   const pending = openAsks();
   if (pending.length) lines.push('', `❗ Ждут вашего ответа: <b>${pending.length}</b>`);
   lines.push('', '<i>Чтобы написать — просто отправьте сообщение.</i>');
@@ -425,8 +450,46 @@ async function screenHome() {
   if (pending.length) rows.push([{ text: `❗ Ответить на вопросы (${pending.length})`, callback_data: 'nav:asks' }]);
   rows.push([{ text: '📋 Задачи · кому пишу', callback_data: 'nav:tasks' }, { text: '🆕 Новая задача', callback_data: 'act:new' }]);
   if (t && st === 'busy') rows.push([{ text: '⏹ Остановить', callback_data: `act:stop:${k(t.id)}` }]);
+  rows.push([muted() ? { text: '🔔 Включить уведомления', callback_data: 'act:unmute' } : { text: '🔕 Не беспокоить', callback_data: 'nav:mute' }]);
   rows.push([{ text: '📁 Сменить проект', callback_data: 'nav:proj' }, { text: '🔄 Обновить', callback_data: 'nav:home' }]);
   return { text: lines.join('\n'), rows };
+}
+
+function screenMute() {
+  return {
+    text:
+      '🔕 <b>Не беспокоить</b>\n\nБот перестанет сам присылать ответы руководителя, вопросы, запросы разрешений, ошибки и предупреждения о лимитах.\n' +
+      'Меню и ответы на ваши сообщения работают как обычно; вопросы копятся в «Ждут ответа».\n\nНа сколько выключить?',
+    rows: [
+      [{ text: '1 час', callback_data: 'act:mute:60' }, { text: '3 часа', callback_data: 'act:mute:180' }],
+      [{ text: 'До 9:00 утра', callback_data: 'act:mute:morning' }, { text: 'Пока не включу', callback_data: 'act:mute:forever' }],
+      [{ text: '⬅ Назад', callback_data: 'nav:home' }],
+    ],
+  };
+}
+
+function setMute(arg) {
+  if (arg === 'off') {
+    state.muteUntil = 0;
+  } else if (arg === 'forever') {
+    state.muteUntil = -1;
+  } else if (arg === 'morning') {
+    const d = new Date();
+    if (d.getHours() >= 9) d.setDate(d.getDate() + 1);
+    d.setHours(9, 0, 0, 0);
+    state.muteUntil = d.getTime();
+  } else {
+    state.muteUntil = Date.now() + (Number(arg) || 60) * 60000;
+  }
+  if (arg !== 'off') state.missed = 0;
+  save();
+}
+
+function unmuteNote() {
+  const n = state.missed || 0;
+  state.missed = 0;
+  save();
+  return `🔔 Уведомления включены.${n ? `\nПока было тихо, пропущено: ${n}. Ответы — в «📋 Задачи», вопросы — в «❗ Ждут ответа».` : ''}`;
 }
 
 let projectChoices = [];
@@ -582,6 +645,15 @@ async function onCommand(chatId, cmd, arg) {
       return show(chatId, await screenHome());
     case 'help':
       return show(chatId, screenHelp());
+    case 'mute':
+      if (arg) {
+        setMute(/^\d+$/.test(arg) ? String(Number(arg) * 60) : arg === 'утро' || arg === 'morning' ? 'morning' : 'forever');
+        return reply(chatId, `🔕 Уведомления выключены ${muteLabel()}. Включить — /unmute или кнопкой в меню.`);
+      }
+      return show(chatId, screenMute());
+    case 'unmute':
+      setMute('off');
+      return reply(chatId, unmuteNote());
     case 'limits':
     case 'limit': {
       await limitsApi.refresh();
@@ -683,7 +755,7 @@ async function onCallback(q) {
     if (kind === 'nav') {
       await done();
       const screen =
-        a === 'home' ? await screenHome() : a === 'proj' ? await screenProjects() : a === 'tasks' ? await screenTasks() : a === 'asks' ? screenAsks() : screenHelp();
+        a === 'home' ? await screenHome() : a === 'proj' ? await screenProjects() : a === 'tasks' ? await screenTasks() : a === 'asks' ? screenAsks() : a === 'mute' ? screenMute() : screenHelp();
       return show(chatId, screen, msgId);
     }
     if (kind === 'proj') {
@@ -701,6 +773,17 @@ async function onCallback(q) {
     }
     if (kind === 'act') {
       const sid = b ? sidOf.get(b) : null;
+      if (a === 'mute' || a === 'unmute') {
+        await done(a === 'mute' ? 'Не беспокоить' : 'Уведомления включены');
+        let note = '';
+        if (a === 'mute') setMute(b);
+        else {
+          setMute('off');
+          note = unmuteNote();
+        }
+        if (note) await reply(chatId, note);
+        return show(chatId, await screenHome(), msgId);
+      }
       if (a === 'limits') {
         await done();
         await limitsApi.refresh();
@@ -924,7 +1007,7 @@ async function watchTick() {
       w.baseline = hashText(r.text);
       markDelivered(sid, r.text);
       const s = (await sessionInfo(sid)) || { id: sid, title: 'Сессия', agent: null };
-      await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid, buttons: replyButtons(sid) });
+      await notify({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid, buttons: replyButtons(sid) });
     } catch (e) {
       if (/404|not found/i.test(String(e.message))) watches.delete(sid);
     }
@@ -1038,7 +1121,7 @@ async function onSessionEvent(req) {
       const body = (c.reply || '').trim() || '(без текста)';
       if (wasDelivered(ev.session.id, body)) return; // уже прислали, пока помощники работали
       markDelivered(ev.session.id, body);
-      await sendOwner({ html: where, body: c.replyTruncated ? body + '\n…' : body, markdown: true, sessionId: ev.session.id, buttons: replyButtons(ev.session.id) });
+      await notify({ html: where, body: c.replyTruncated ? body + '\n…' : body, markdown: true, sessionId: ev.session.id, buttons: replyButtons(ev.session.id) });
       return;
     }
     case 'turn-failed': {
@@ -1046,7 +1129,7 @@ async function onSessionEvent(req) {
       const html = `❌ ${where}\n<b>Ошибка</b>`;
       const body = c.error ? `${c.error.message || c.error.type}` : '';
       asks.set(id, { at: Date.now(), kind: 'retry', sessionId: ev.session.id, title: `Ошибка: ${s.title}`, html, body });
-      await sendOwner({
+      await notify({
         html,
         body,
         buttons: [[{ text: '🔁 Повторить', callback_data: `retry:${id}` }]],
@@ -1061,7 +1144,7 @@ async function onSessionEvent(req) {
         .join('\n');
       const html = `🔐 ${where}\n<b>Просит разрешение</b>`;
       asks.set(id, { at: Date.now(), kind: 'perm', sessionId: ev.session.id, requestId: ev.permission && ev.permission.requestId, title: `${ROLE[s.agent] || 'Агент'}: ${c.action || 'разрешение'}`, html, body: detail });
-      await sendOwner({
+      await notify({
         html,
         body: detail,
         buttons: [[{ text: '✅ Разрешить', callback_data: `perm:${id}:y` }, { text: '🚫 Отклонить', callback_data: `perm:${id}:n` }]],
@@ -1074,12 +1157,13 @@ async function onSessionEvent(req) {
       if (ask && ask.kind === 'form') {
         const html = `❓ ${where}\n<b>${esc(ask.title || 'Агент задаёт вопрос')}</b>`;
         asks.set('f' + ask.id.slice(-7), { at: Date.now(), kind: 'form', sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], title: ask.title || 'Вопрос агента', html });
+        if (muted()) return countMissed(); // ответить можно позже из «Ждут ответа»
         await sendOwner({ html, body: '', sessionId: ev.session.id });
         state.pending = { kind: 'form', sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], i: 0, values: {} };
         save();
         return askField(state.ownerId);
       }
-      await sendOwner({
+      await notify({
         html: `❓ ${where}\n<b>${esc((ask && ask.title) || 'Агент ждёт ответа')}</b>`,
         body: 'Нажмите «💬 Ответить» и напишите ответ — он уйдёт агенту.',
         sessionId: ev.session.id,
@@ -1175,6 +1259,8 @@ async function connectBot() {
         { command: 'new', description: '🆕 Новая задача' },
         { command: 'tasks', description: '📋 Задачи проекта' },
         { command: 'limits', description: '📊 Лимиты Claude и ChatGPT' },
+        { command: 'mute', description: '🔕 Не беспокоить' },
+        { command: 'unmute', description: '🔔 Включить уведомления' },
         { command: 'help', description: '❔ Как пользоваться' },
       ],
     }).catch(() => {});
@@ -1245,7 +1331,7 @@ async function checkLimitAlerts(snap) {
       if ((sent[id] || 0) >= level) continue;
       sent[id] = level;
       changed = true;
-      if (!state.limitAlertsOn) continue; // выключено — только запоминаем, чтобы не прислать задним числом
+      if (!state.limitAlertsOn || muted()) continue; // выключено — только запоминаем, чтобы не прислать задним числом
       const when = w.resetAt ? `\nСброс: ${fmtResetLong(w.resetAt)}` : '';
       await reply(state.ownerId, `${level >= 95 ? '🔴' : '🟠'} <b>${p.name}: ${name} использован на ${w.pct}%</b>${when}`).catch(() => {});
     }

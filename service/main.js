@@ -592,6 +592,21 @@ function chunks(text, max = TG_TEXT_MAX) {
   if (rest) out.push(rest);
   return out.length ? out : [""];
 }
+var muted = () => state.muteUntil === -1 || (state.muteUntil || 0) > Date.now();
+function muteLabel() {
+  if (state.muteUntil === -1) return "\u043F\u043E\u043A\u0430 \u043D\u0435 \u0432\u043A\u043B\u044E\u0447\u0438\u0442\u0435";
+  const d = new Date(state.muteUntil);
+  const hh = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return d.toDateString() === (/* @__PURE__ */ new Date()).toDateString() ? `\u0434\u043E ${hh}` : `\u0434\u043E \u0437\u0430\u0432\u0442\u0440\u0430 ${hh}`;
+}
+function countMissed() {
+  state.missed = (state.missed || 0) + 1;
+  save();
+}
+async function notify(args) {
+  if (muted()) return countMissed();
+  return sendOwner(args);
+}
 async function sendOwner({ html = "", body = "", buttons = null, sessionId = null, markdown = false }) {
   if (!state.ownerId) return null;
   const parts = chunks(body, TG_TEXT_MAX - html.length - 400);
@@ -756,7 +771,9 @@ var HELP = [
   "\u{1F4CB} <b>\u0417\u0430\u0434\u0430\u0447\u0438</b> \u2014 \u0432\u0441\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u043F\u0440\u043E\u0435\u043A\u0442\u0430; \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \u043B\u044E\u0431\u0443\u044E, \u0447\u0442\u043E\u0431\u044B \u043F\u043E\u0441\u043C\u043E\u0442\u0440\u0435\u0442\u044C \u0435\u0451 \u0438\u043B\u0438 \u043F\u0438\u0441\u0430\u0442\u044C \u0442\u0443\u0434\u0430.",
   "",
   "\u041E\u0442\u0432\u0435\u0442\u044B \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F, \u0432\u043E\u043F\u0440\u043E\u0441\u044B \u0438 \u0437\u0430\u043F\u0440\u043E\u0441\u044B \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0439 \u043F\u0440\u0438\u0445\u043E\u0434\u044F\u0442 \u0441\u0430\u043C\u0438.",
-  "\u041F\u043E\u0434 \u043A\u0430\u0436\u0434\u044B\u043C \u043E\u0442\u0432\u0435\u0442\u043E\u043C \u0435\u0441\u0442\u044C \u043A\u043D\u043E\u043F\u043A\u0430 \xAB\u{1F4AC} \u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB \u2014 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u0439 \u0442\u0435\u043A\u0441\u0442 \u0443\u0439\u0434\u0451\u0442 \u0432 \u044D\u0442\u0443 \u0437\u0430\u0434\u0430\u0447\u0443."
+  "\u041F\u043E\u0434 \u043A\u0430\u0436\u0434\u044B\u043C \u043E\u0442\u0432\u0435\u0442\u043E\u043C \u0435\u0441\u0442\u044C \u043A\u043D\u043E\u043F\u043A\u0430 \xAB\u{1F4AC} \u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB \u2014 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u0439 \u0442\u0435\u043A\u0441\u0442 \u0443\u0439\u0434\u0451\u0442 \u0432 \u044D\u0442\u0443 \u0437\u0430\u0434\u0430\u0447\u0443.",
+  "\u{1F515} <b>\u041D\u0435 \u0431\u0435\u0441\u043F\u043E\u043A\u043E\u0438\u0442\u044C</b> \u2014 \u043A\u043D\u043E\u043F\u043A\u0430 \u0432 \u043C\u0435\u043D\u044E \u0438\u043B\u0438 /mute: \u0431\u043E\u0442 \u043F\u0435\u0440\u0435\u0441\u0442\u0430\u043D\u0435\u0442 \u043F\u0440\u0438\u0441\u044B\u043B\u0430\u0442\u044C \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u044F \u0441\u0430\u043C (\u043D\u0430 \u0447\u0430\u0441, \u0434\u043E \u0443\u0442\u0440\u0430 \u0438\u043B\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435 \u0432\u043A\u043B\u044E\u0447\u0438\u0442\u0435). /unmute \u2014 \u0432\u043A\u043B\u044E\u0447\u0438\u0442\u044C.",
+  "\u{1F4CA} \u041D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \xAB\u043B\u0438\u043C\u0438\u0442\xBB \u2014 \u043F\u0440\u0438\u0448\u043B\u044E \u043E\u0441\u0442\u0430\u0442\u043E\u043A \u043B\u0438\u043C\u0438\u0442\u043E\u0432 Claude \u0438 ChatGPT."
 ].join("\n");
 var STATUS_RU = { busy: "\u2699\uFE0F \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442", idle: "\u2615 \u0441\u0432\u043E\u0431\u043E\u0434\u0435\u043D", waiting: "\u2753 \u0436\u0434\u0451\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430" };
 var STATUS_ICON = { busy: "\u2699\uFE0F", idle: "\u2615", waiting: "\u2753" };
@@ -821,8 +838,14 @@ var openAsks = () => {
 async function screenHome() {
   if (!state.project) {
     return {
-      text: "\u{1F3E0} <b>\u0413\u043B\u0430\u0432\u043D\u043E\u0435 \u043C\u0435\u043D\u044E</b>\n\n\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442 \u2014 \u0434\u0430\u043B\u044C\u0448\u0435 \u0432\u0441\u0451 \u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0438\u0434\u0451\u0442 \u0441 \u0435\u0433\u043E \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u0435\u043C.",
-      rows: [[{ text: "\u{1F4C1} \u0412\u044B\u0431\u0440\u0430\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442", callback_data: "nav:proj" }], [{ text: "\u2754 \u041A\u0430\u043A \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F", callback_data: "nav:help" }]]
+      text: "\u{1F3E0} <b>\u0413\u043B\u0430\u0432\u043D\u043E\u0435 \u043C\u0435\u043D\u044E</b>\n\n\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442 \u2014 \u0434\u0430\u043B\u044C\u0448\u0435 \u0432\u0441\u0451 \u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0438\u0434\u0451\u0442 \u0441 \u0435\u0433\u043E \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u0435\u043C." + (muted() ? `
+
+\u{1F515} \u0423\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u044B ${muteLabel()}` : ""),
+      rows: [
+        [{ text: "\u{1F4C1} \u0412\u044B\u0431\u0440\u0430\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442", callback_data: "nav:proj" }],
+        [muted() ? { text: "\u{1F514} \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0443\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F", callback_data: "act:unmute" } : { text: "\u{1F515} \u041D\u0435 \u0431\u0435\u0441\u043F\u043E\u043A\u043E\u0438\u0442\u044C", callback_data: "nav:mute" }],
+        [{ text: "\u2754 \u041A\u0430\u043A \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F", callback_data: "nav:help" }]
+      ]
     };
   }
   const t = await currentTarget();
@@ -839,14 +862,49 @@ async function screenHome() {
     lines.push("\u{1F4AC} \u0417\u0430\u0434\u0430\u0447 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u2014 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435, \u0438 \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044C \u043D\u0430\u0447\u043D\u0451\u0442 \u043D\u043E\u0432\u0443\u044E.");
   }
   lines.push("", ...limitsLines());
+  if (muted()) lines.push("", `\u{1F515} \u0423\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u044B ${muteLabel()}${state.missed ? ` \xB7 \u043F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043E: ${state.missed}` : ""}`);
   const pending = openAsks();
   if (pending.length) lines.push("", `\u2757 \u0416\u0434\u0443\u0442 \u0432\u0430\u0448\u0435\u0433\u043E \u043E\u0442\u0432\u0435\u0442\u0430: <b>${pending.length}</b>`);
   lines.push("", "<i>\u0427\u0442\u043E\u0431\u044B \u043D\u0430\u043F\u0438\u0441\u0430\u0442\u044C \u2014 \u043F\u0440\u043E\u0441\u0442\u043E \u043E\u0442\u043F\u0440\u0430\u0432\u044C\u0442\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435.</i>");
   if (pending.length) rows.push([{ text: `\u2757 \u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C \u043D\u0430 \u0432\u043E\u043F\u0440\u043E\u0441\u044B (${pending.length})`, callback_data: "nav:asks" }]);
   rows.push([{ text: "\u{1F4CB} \u0417\u0430\u0434\u0430\u0447\u0438 \xB7 \u043A\u043E\u043C\u0443 \u043F\u0438\u0448\u0443", callback_data: "nav:tasks" }, { text: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430", callback_data: "act:new" }]);
   if (t && st === "busy") rows.push([{ text: "\u23F9 \u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C", callback_data: `act:stop:${k(t.id)}` }]);
+  rows.push([muted() ? { text: "\u{1F514} \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0443\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F", callback_data: "act:unmute" } : { text: "\u{1F515} \u041D\u0435 \u0431\u0435\u0441\u043F\u043E\u043A\u043E\u0438\u0442\u044C", callback_data: "nav:mute" }]);
   rows.push([{ text: "\u{1F4C1} \u0421\u043C\u0435\u043D\u0438\u0442\u044C \u043F\u0440\u043E\u0435\u043A\u0442", callback_data: "nav:proj" }, { text: "\u{1F504} \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C", callback_data: "nav:home" }]);
   return { text: lines.join("\n"), rows };
+}
+function screenMute() {
+  return {
+    text: "\u{1F515} <b>\u041D\u0435 \u0431\u0435\u0441\u043F\u043E\u043A\u043E\u0438\u0442\u044C</b>\n\n\u0411\u043E\u0442 \u043F\u0435\u0440\u0435\u0441\u0442\u0430\u043D\u0435\u0442 \u0441\u0430\u043C \u043F\u0440\u0438\u0441\u044B\u043B\u0430\u0442\u044C \u043E\u0442\u0432\u0435\u0442\u044B \u0440\u0443\u043A\u043E\u0432\u043E\u0434\u0438\u0442\u0435\u043B\u044F, \u0432\u043E\u043F\u0440\u043E\u0441\u044B, \u0437\u0430\u043F\u0440\u043E\u0441\u044B \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0439, \u043E\u0448\u0438\u0431\u043A\u0438 \u0438 \u043F\u0440\u0435\u0434\u0443\u043F\u0440\u0435\u0436\u0434\u0435\u043D\u0438\u044F \u043E \u043B\u0438\u043C\u0438\u0442\u0430\u0445.\n\u041C\u0435\u043D\u044E \u0438 \u043E\u0442\u0432\u0435\u0442\u044B \u043D\u0430 \u0432\u0430\u0448\u0438 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u044F \u0440\u0430\u0431\u043E\u0442\u0430\u044E\u0442 \u043A\u0430\u043A \u043E\u0431\u044B\u0447\u043D\u043E; \u0432\u043E\u043F\u0440\u043E\u0441\u044B \u043A\u043E\u043F\u044F\u0442\u0441\u044F \u0432 \xAB\u0416\u0434\u0443\u0442 \u043E\u0442\u0432\u0435\u0442\u0430\xBB.\n\n\u041D\u0430 \u0441\u043A\u043E\u043B\u044C\u043A\u043E \u0432\u044B\u043A\u043B\u044E\u0447\u0438\u0442\u044C?",
+    rows: [
+      [{ text: "1 \u0447\u0430\u0441", callback_data: "act:mute:60" }, { text: "3 \u0447\u0430\u0441\u0430", callback_data: "act:mute:180" }],
+      [{ text: "\u0414\u043E 9:00 \u0443\u0442\u0440\u0430", callback_data: "act:mute:morning" }, { text: "\u041F\u043E\u043A\u0430 \u043D\u0435 \u0432\u043A\u043B\u044E\u0447\u0443", callback_data: "act:mute:forever" }],
+      [{ text: "\u2B05 \u041D\u0430\u0437\u0430\u0434", callback_data: "nav:home" }]
+    ]
+  };
+}
+function setMute(arg) {
+  if (arg === "off") {
+    state.muteUntil = 0;
+  } else if (arg === "forever") {
+    state.muteUntil = -1;
+  } else if (arg === "morning") {
+    const d = /* @__PURE__ */ new Date();
+    if (d.getHours() >= 9) d.setDate(d.getDate() + 1);
+    d.setHours(9, 0, 0, 0);
+    state.muteUntil = d.getTime();
+  } else {
+    state.muteUntil = Date.now() + (Number(arg) || 60) * 6e4;
+  }
+  if (arg !== "off") state.missed = 0;
+  save();
+}
+function unmuteNote() {
+  const n = state.missed || 0;
+  state.missed = 0;
+  save();
+  return `\u{1F514} \u0423\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F \u0432\u043A\u043B\u044E\u0447\u0435\u043D\u044B.${n ? `
+\u041F\u043E\u043A\u0430 \u0431\u044B\u043B\u043E \u0442\u0438\u0445\u043E, \u043F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043E: ${n}. \u041E\u0442\u0432\u0435\u0442\u044B \u2014 \u0432 \xAB\u{1F4CB} \u0417\u0430\u0434\u0430\u0447\u0438\xBB, \u0432\u043E\u043F\u0440\u043E\u0441\u044B \u2014 \u0432 \xAB\u2757 \u0416\u0434\u0443\u0442 \u043E\u0442\u0432\u0435\u0442\u0430\xBB.` : ""}`;
 }
 var projectChoices = [];
 async function screenProjects() {
@@ -987,6 +1045,15 @@ async function onCommand(chatId, cmd, arg) {
       return show(chatId, await screenHome());
     case "help":
       return show(chatId, screenHelp());
+    case "mute":
+      if (arg) {
+        setMute(/^\d+$/.test(arg) ? String(Number(arg) * 60) : arg === "\u0443\u0442\u0440\u043E" || arg === "morning" ? "morning" : "forever");
+        return reply(chatId, `\u{1F515} \u0423\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u044B ${muteLabel()}. \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u2014 /unmute \u0438\u043B\u0438 \u043A\u043D\u043E\u043F\u043A\u043E\u0439 \u0432 \u043C\u0435\u043D\u044E.`);
+      }
+      return show(chatId, screenMute());
+    case "unmute":
+      setMute("off");
+      return reply(chatId, unmuteNote());
     case "limits":
     case "limit": {
       await limitsApi.refresh();
@@ -1076,7 +1143,7 @@ async function onCallback(q) {
     const [kind, a, b] = data.split(":");
     if (kind === "nav") {
       await done();
-      const screen = a === "home" ? await screenHome() : a === "proj" ? await screenProjects() : a === "tasks" ? await screenTasks() : a === "asks" ? screenAsks() : screenHelp();
+      const screen = a === "home" ? await screenHome() : a === "proj" ? await screenProjects() : a === "tasks" ? await screenTasks() : a === "asks" ? screenAsks() : a === "mute" ? screenMute() : screenHelp();
       return show(chatId, screen, msgId);
     }
     if (kind === "proj") {
@@ -1094,6 +1161,17 @@ async function onCallback(q) {
     }
     if (kind === "act") {
       const sid = b ? sidOf.get(b) : null;
+      if (a === "mute" || a === "unmute") {
+        await done(a === "mute" ? "\u041D\u0435 \u0431\u0435\u0441\u043F\u043E\u043A\u043E\u0438\u0442\u044C" : "\u0423\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F \u0432\u043A\u043B\u044E\u0447\u0435\u043D\u044B");
+        let note = "";
+        if (a === "mute") setMute(b);
+        else {
+          setMute("off");
+          note = unmuteNote();
+        }
+        if (note) await reply(chatId, note);
+        return show(chatId, await screenHome(), msgId);
+      }
       if (a === "limits") {
         await done();
         await limitsApi.refresh();
@@ -1290,7 +1368,7 @@ async function watchTick() {
       w.baseline = hashText(r.text);
       markDelivered(sid, r.text);
       const s = await sessionInfo(sid) || { id: sid, title: "\u0421\u0435\u0441\u0441\u0438\u044F", agent: null };
-      await sendOwner({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid, buttons: replyButtons(sid) });
+      await notify({ html: whereHtml(s, projectName(sessionDir(s))), body: r.text, markdown: true, sessionId: sid, buttons: replyButtons(sid) });
     } catch (e) {
       if (/404|not found/i.test(String(e.message))) watches.delete(sid);
     }
@@ -1396,7 +1474,7 @@ async function onSessionEvent(req) {
       const body = (c.reply || "").trim() || "(\u0431\u0435\u0437 \u0442\u0435\u043A\u0441\u0442\u0430)";
       if (wasDelivered(ev.session.id, body)) return;
       markDelivered(ev.session.id, body);
-      await sendOwner({ html: where, body: c.replyTruncated ? body + "\n\u2026" : body, markdown: true, sessionId: ev.session.id, buttons: replyButtons(ev.session.id) });
+      await notify({ html: where, body: c.replyTruncated ? body + "\n\u2026" : body, markdown: true, sessionId: ev.session.id, buttons: replyButtons(ev.session.id) });
       return;
     }
     case "turn-failed": {
@@ -1405,7 +1483,7 @@ async function onSessionEvent(req) {
 <b>\u041E\u0448\u0438\u0431\u043A\u0430</b>`;
       const body = c.error ? `${c.error.message || c.error.type}` : "";
       asks.set(id, { at: Date.now(), kind: "retry", sessionId: ev.session.id, title: `\u041E\u0448\u0438\u0431\u043A\u0430: ${s.title}`, html, body });
-      await sendOwner({
+      await notify({
         html,
         body,
         buttons: [[{ text: "\u{1F501} \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C", callback_data: `retry:${id}` }]],
@@ -1419,7 +1497,7 @@ async function onSessionEvent(req) {
       const html = `\u{1F510} ${where}
 <b>\u041F\u0440\u043E\u0441\u0438\u0442 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435</b>`;
       asks.set(id, { at: Date.now(), kind: "perm", sessionId: ev.session.id, requestId: ev.permission && ev.permission.requestId, title: `${ROLE[s.agent] || "\u0410\u0433\u0435\u043D\u0442"}: ${c.action || "\u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435"}`, html, body: detail });
-      await sendOwner({
+      await notify({
         html,
         body: detail,
         buttons: [[{ text: "\u2705 \u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C", callback_data: `perm:${id}:y` }, { text: "\u{1F6AB} \u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C", callback_data: `perm:${id}:n` }]],
@@ -1433,12 +1511,13 @@ async function onSessionEvent(req) {
         const html = `\u2753 ${where}
 <b>${esc(ask.title || "\u0410\u0433\u0435\u043D\u0442 \u0437\u0430\u0434\u0430\u0451\u0442 \u0432\u043E\u043F\u0440\u043E\u0441")}</b>`;
         asks.set("f" + ask.id.slice(-7), { at: Date.now(), kind: "form", sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], title: ask.title || "\u0412\u043E\u043F\u0440\u043E\u0441 \u0430\u0433\u0435\u043D\u0442\u0430", html });
+        if (muted()) return countMissed();
         await sendOwner({ html, body: "", sessionId: ev.session.id });
         state.pending = { kind: "form", sessionId: ev.session.id, formId: ask.id, fields: ask.fields || [], i: 0, values: {} };
         save();
         return askField(state.ownerId);
       }
-      await sendOwner({
+      await notify({
         html: `\u2753 ${where}
 <b>${esc(ask && ask.title || "\u0410\u0433\u0435\u043D\u0442 \u0436\u0434\u0451\u0442 \u043E\u0442\u0432\u0435\u0442\u0430")}</b>`,
         body: "\u041D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u{1F4AC} \u041E\u0442\u0432\u0435\u0442\u0438\u0442\u044C\xBB \u0438 \u043D\u0430\u043F\u0438\u0448\u0438\u0442\u0435 \u043E\u0442\u0432\u0435\u0442 \u2014 \u043E\u043D \u0443\u0439\u0434\u0451\u0442 \u0430\u0433\u0435\u043D\u0442\u0443.",
@@ -1533,6 +1612,8 @@ async function connectBot() {
         { command: "new", description: "\u{1F195} \u041D\u043E\u0432\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430" },
         { command: "tasks", description: "\u{1F4CB} \u0417\u0430\u0434\u0430\u0447\u0438 \u043F\u0440\u043E\u0435\u043A\u0442\u0430" },
         { command: "limits", description: "\u{1F4CA} \u041B\u0438\u043C\u0438\u0442\u044B Claude \u0438 ChatGPT" },
+        { command: "mute", description: "\u{1F515} \u041D\u0435 \u0431\u0435\u0441\u043F\u043E\u043A\u043E\u0438\u0442\u044C" },
+        { command: "unmute", description: "\u{1F514} \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0443\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u044F" },
         { command: "help", description: "\u2754 \u041A\u0430\u043A \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C\u0441\u044F" }
       ]
     }).catch(() => {
@@ -1595,7 +1676,7 @@ async function checkLimitAlerts(snap) {
       if ((sent[id] || 0) >= level) continue;
       sent[id] = level;
       changed = true;
-      if (!state.limitAlertsOn) continue;
+      if (!state.limitAlertsOn || muted()) continue;
       const when = w.resetAt ? `
 \u0421\u0431\u0440\u043E\u0441: ${fmtResetLong(w.resetAt)}` : "";
       await reply(state.ownerId, `${level >= 95 ? "\u{1F534}" : "\u{1F7E0}"} <b>${p.name}: ${name} \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D \u043D\u0430 ${w.pct}%</b>${when}`).catch(() => {
