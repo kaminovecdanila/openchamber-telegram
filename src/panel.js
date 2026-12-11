@@ -44,6 +44,7 @@ function render(s) {
   }
   if (s.owner) steps.push(s.project ? ok(`Проект: <b>${esc(s.project)}</b> (сменить — /project в боте)`) : todo('В боте выберите проект: /project'));
   $('steps').innerHTML = steps.join('');
+  renderLimits(s);
   $('err').textContent = s.error ? `Telegram: ${s.error}` : s.opencode ? '' : 'Нет доступа к сессиям OpenCode — подтвердите разрешения расширения.';
   if (s.bot) $('change').hidden = false;
   const save = $('saveTok');
@@ -61,6 +62,32 @@ function render(s) {
     };
   const unlink = $('unlink');
   if (unlink) unlink.onclick = async () => render(await call('POST', '/unlink'));
+}
+
+function renderLimits(s) {
+  const box = $('limits');
+  if (!box || box.contains(document.activeElement)) return;
+  const nums = s.limits ? `5 ч — <b>${s.limits.five ?? '—'}%</b>, неделя — <b>${s.limits.week ?? '—'}%</b>` : '';
+  box.innerHTML =
+    `<h2>Лимиты Claude</h2>` +
+    (nums ? `<div class="ok">✔ ${nums}${s.claudeCodeFile ? ` <span class="hint">из ${esc(s.claudeCodeFile)}</span>` : ''}</div>` : '') +
+    (s.limitsError ? `<div class="warn">${esc(s.limitsError)}</div>` : '') +
+    `<label class="chk"><input type="checkbox" id="useCC" ${s.useClaudeCode ? 'checked' : ''}> Брать вход из Claude Code на этом компьютере</label>` +
+    `<div class="hint">Расширение прочитает файл <code>.credentials.json</code> в папке <code>.claude</code> и спросит у Anthropic только остаток лимитов. Вход никуда больше не отправляется, в Telegram уходят одни проценты.</div>` +
+    `<div class="row"><input id="ccPath" placeholder="Папка .claude, если не нашлась сама (например D:\\.claude)" value="${esc(s.claudeCodePath)}"><button id="saveCC">Применить</button></div>` +
+    (s.quotaReceived && !s.limits ? `<details><summary class="hint">Что передал OpenChamber</summary><div class="hint">${s.quotaReceived.map(esc).join('<br>') || 'ничего'}</div></details>` : '');
+  $('saveCC').onclick = async () => {
+    $('saveCC').disabled = true;
+    try {
+      const r = await call('POST', '/limits', { useClaudeCode: $('useCC').checked, path: $('ccPath').value });
+      box.blur?.();
+      document.activeElement?.blur?.();
+      render(r);
+    } catch (e) {
+      $('err').textContent = e.message;
+    }
+  };
+  $('useCC').onchange = () => $('saveCC').click();
 }
 
 $('change').onclick = () => {
@@ -102,5 +129,5 @@ host
   .catch(() => {});
 void refresh();
 setInterval(() => {
-  if (!document.querySelector('#tok:focus')) void refresh();
+  if (!document.querySelector('#tok:focus, #ccPath:focus')) void refresh();
 }, 5000);

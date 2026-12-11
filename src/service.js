@@ -12,6 +12,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { createServiceHost, readQuotaProviderRequest, readSessionEventRequest } from '@openchamber/sdk';
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT);
@@ -1181,6 +1182,11 @@ function publicStatus() {
     opencode: !!OC,
     limits: limits.five ? { five: limits.five.pct, week: limits.week && limits.week.pct } : null,
     limitsError: limits.error,
+    limitsAt: limits.at || null,
+    useClaudeCode: !!state.useClaudeCode,
+    claudeCodePath: state.claudeCodePath || '',
+    claudeCodeFile: limits.source || null,
+    quotaReceived: limits.received || null,
   };
 }
 
@@ -1214,10 +1220,66 @@ async function fetchLimits(access) {
   return j;
 }
 
+// ── второй источник: вход Claude Code на этом компьютере (файл .credentials.json) ──
+// Включается в панели расширения. Файл только читается: обновляет вход сам Claude Code.
+function claudeCodeFiles() {
+  const dirs = [];
+  if (state.claudeCodePath) dirs.push(state.claudeCodePath);
+  if (process.env.CLAUDE_CONFIG_DIR) dirs.push(process.env.CLAUDE_CONFIG_DIR);
+  dirs.push(path.join(os.homedir(), '.claude'));
+  if (process.platform === 'win32') for (const d of 'CDEFGH') dirs.push(`${d}:\\.claude`);
+  return [...new Set(dirs)].map((d) => (/\.json$/i.test(d) ? d : path.join(d, '.credentials.json')));
+}
+
+function readClaudeCode() {
+  for (const f of claudeCodeFiles()) {
+    let raw;
+    try {
+      raw = fs.readFileSync(f, 'utf8');
+    } catch {
+      continue;
+    }
+    try {
+      const o = JSON.parse(raw).claudeAiOauth;
+      if (o && o.accessToken) return { file: f, access: o.accessToken, expires: toMs(o.expiresAt) || 0, plan: o.subscriptionType || null };
+    } catch {
+      /* битый файл — ищем дальше */
+    }
+  }
+  return null;
+}
+
+/** Откуда брать вход: из OpenCode (через «Использование») или из Claude Code. */
+function currentCred() {
+  if (state.useClaudeCode) {
+    const c = readClaudeCode();
+    limits.source = c ? c.file : null;
+    if (c) return c;
+  }
+  return claudeCred;
+}
+
 async function refreshLimits() {
+  const cred = currentCred();
+  if (!cred) {
+    if (state.useClaudeCode) limits.error = 'не найден вход Claude Code (.credentials.json) — укажите папку .claude в панели расширения';
+    return;
+  }
+  const prev = claudeCred;
+  claudeCred = cred;
+  try {
+    await refreshLimitsWith();
+  } finally {
+    if (state.useClaudeCode) claudeCred = prev;
+  }
+}
+
+async function refreshLimitsWith() {
   if (!claudeCred) return;
   if (claudeCred.expires && claudeCred.expires < Date.now() + 30000) {
-    limits.error = 'вход в Claude устарел — откройте «Использование» в OpenChamber';
+    limits.error = state.useClaudeCode
+      ? 'вход Claude Code истёк — он обновится, когда агент Claude снова поработает'
+      : 'вход в Claude устарел — откройте «Использование» в OpenChamber';
     return;
   }
   try {
@@ -1227,6 +1289,7 @@ async function refreshLimits() {
   }
 }
 setInterval(() => void refreshLimits(), 5 * 60 * 1000);
+setTimeout(() => void refreshLimits(), 3000);
 
 /** Предупреждения в Telegram: 80% и 95% каждого окна (один раз до его сброса). */
 async function checkLimitAlerts() {
@@ -1275,15 +1338,22 @@ async function onQuota(body) {
   const req = readQuotaProviderRequest(body);
   if (!req) return null;
   const creds = req.input.credentials || {};
-  const oauth = CLAUDE_PROVIDERS.map((p) => creds[p]).find((c) => c && c.type === 'oauth' && c.access);
-  if (!oauth) {
-    const hasKey = CLAUDE_PROVIDERS.some((p) => creds[p] && creds[p].type === 'api');
-    return {
-      ok: true,
-      data: { ok: false, configured: true, error: hasKey ? 'Claude подключён по API-ключу — у ключа нет лимитов подписки' : 'Нет входа в Claude по подписке', usage: null },
-    };
+  let oauth = CLAUDE_PROVIDERS.map((p) => creds[p]).find((c) => c && c.type === 'oauth' && c.access);
+  // что пришло — без самих секретов, только вид и имена полей
+  limits.received = Object.entries(creds).map(([id, c]) => `${id}: ${c && c.type ? c.type : '?'} [${Object.keys(c || {}).filter((k) => k !== 'type').join(', ')}]`);
+  if (!oauth && state.useClaudeCode) {
+    const c = readClaudeCode();
+    if (c) oauth = { access: c.access, expires: c.expires };
   }
-  claudeCred = { access: oauth.access, expires: oauth.expires || 0 };
+  if (!oauth) {
+    const hasKey = CLAUDE_PROVIDERS.some((p) => creds[p] && creds[p].type === 'api' && creds[p].key);
+    const err = hasKey
+      ? 'Claude в OpenCode подключён по API-ключу — у ключа нет лимитов подписки. Включите «Брать вход из Claude Code» в панели Telegram.'
+      : 'OpenCode не хранит вход в Claude по подписке. Включите «Брать вход из Claude Code» в панели Telegram.';
+    limits.error = err;
+    return { ok: true, data: { ok: false, configured: true, error: err, usage: null } };
+  }
+  if (!state.useClaudeCode) claudeCred = { access: oauth.access, expires: oauth.expires || 0 };
   try {
     await fetchLimits(oauth.access);
   } catch (e) {
@@ -1329,6 +1399,16 @@ const server = http.createServer(async (req, res) => {
       const result = await onQuota(await readBody(req));
       if (!result) return send(400, { ok: false, error: { message: 'bad request' } });
       return send(200, result);
+    }
+    if (url.pathname === '/limits' && req.method === 'POST') {
+      const b = JSON.parse((await readBody(req)) || '{}');
+      state.useClaudeCode = !!b.useClaudeCode;
+      state.claudeCodePath = String(b.path || '').trim().replace(/^"|"$/g, '');
+      save();
+      limits.error = null;
+      limits.source = null;
+      await refreshLimits();
+      return send(200, publicStatus());
     }
     if (url.pathname === '/status') return send(200, publicStatus());
     if (url.pathname === '/projects' && req.method === 'POST') {

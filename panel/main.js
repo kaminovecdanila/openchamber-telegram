@@ -2100,6 +2100,7 @@ ${GUEST_UI_LOOK_CSS}`;
     }
     if (s.owner) steps.push(s.project ? ok(`\u041F\u0440\u043E\u0435\u043A\u0442: <b>${esc(s.project)}</b> (\u0441\u043C\u0435\u043D\u0438\u0442\u044C \u2014 /project \u0432 \u0431\u043E\u0442\u0435)`) : todo("\u0412 \u0431\u043E\u0442\u0435 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u043E\u0435\u043A\u0442: /project"));
     $("steps").innerHTML = steps.join("");
+    renderLimits(s);
     $("err").textContent = s.error ? `Telegram: ${s.error}` : s.opencode ? "" : "\u041D\u0435\u0442 \u0434\u043E\u0441\u0442\u0443\u043F\u0430 \u043A \u0441\u0435\u0441\u0441\u0438\u044F\u043C OpenCode \u2014 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u044F \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u044F.";
     if (s.bot) $("change").hidden = false;
     const save = $("saveTok");
@@ -2117,6 +2118,24 @@ ${GUEST_UI_LOOK_CSS}`;
       };
     const unlink = $("unlink");
     if (unlink) unlink.onclick = async () => render(await call("POST", "/unlink"));
+  }
+  function renderLimits(s) {
+    const box = $("limits");
+    if (!box || box.contains(document.activeElement)) return;
+    const nums = s.limits ? `5 \u0447 \u2014 <b>${s.limits.five ?? "\u2014"}%</b>, \u043D\u0435\u0434\u0435\u043B\u044F \u2014 <b>${s.limits.week ?? "\u2014"}%</b>` : "";
+    box.innerHTML = `<h2>\u041B\u0438\u043C\u0438\u0442\u044B Claude</h2>` + (nums ? `<div class="ok">\u2714 ${nums}${s.claudeCodeFile ? ` <span class="hint">\u0438\u0437 ${esc(s.claudeCodeFile)}</span>` : ""}</div>` : "") + (s.limitsError ? `<div class="warn">${esc(s.limitsError)}</div>` : "") + `<label class="chk"><input type="checkbox" id="useCC" ${s.useClaudeCode ? "checked" : ""}> \u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code \u043D\u0430 \u044D\u0442\u043E\u043C \u043A\u043E\u043C\u043F\u044C\u044E\u0442\u0435\u0440\u0435</label><div class="hint">\u0420\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u0435 \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0435\u0442 \u0444\u0430\u0439\u043B <code>.credentials.json</code> \u0432 \u043F\u0430\u043F\u043A\u0435 <code>.claude</code> \u0438 \u0441\u043F\u0440\u043E\u0441\u0438\u0442 \u0443 Anthropic \u0442\u043E\u043B\u044C\u043A\u043E \u043E\u0441\u0442\u0430\u0442\u043E\u043A \u043B\u0438\u043C\u0438\u0442\u043E\u0432. \u0412\u0445\u043E\u0434 \u043D\u0438\u043A\u0443\u0434\u0430 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u044F\u0435\u0442\u0441\u044F, \u0432 Telegram \u0443\u0445\u043E\u0434\u044F\u0442 \u043E\u0434\u043D\u0438 \u043F\u0440\u043E\u0446\u0435\u043D\u0442\u044B.</div><div class="row"><input id="ccPath" placeholder="\u041F\u0430\u043F\u043A\u0430 .claude, \u0435\u0441\u043B\u0438 \u043D\u0435 \u043D\u0430\u0448\u043B\u0430\u0441\u044C \u0441\u0430\u043C\u0430 (\u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 D:\\.claude)" value="${esc(s.claudeCodePath)}"><button id="saveCC">\u041F\u0440\u0438\u043C\u0435\u043D\u0438\u0442\u044C</button></div>` + (s.quotaReceived && !s.limits ? `<details><summary class="hint">\u0427\u0442\u043E \u043F\u0435\u0440\u0435\u0434\u0430\u043B OpenChamber</summary><div class="hint">${s.quotaReceived.map(esc).join("<br>") || "\u043D\u0438\u0447\u0435\u0433\u043E"}</div></details>` : "");
+    $("saveCC").onclick = async () => {
+      $("saveCC").disabled = true;
+      try {
+        const r = await call("POST", "/limits", { useClaudeCode: $("useCC").checked, path: $("ccPath").value });
+        box.blur?.();
+        document.activeElement?.blur?.();
+        render(r);
+      } catch (e) {
+        $("err").textContent = e.message;
+      }
+    };
+    $("useCC").onchange = () => $("saveCC").click();
   }
   $("change").onclick = () => {
     $("change").hidden = true;
@@ -2151,6 +2170,6 @@ ${GUEST_UI_LOOK_CSS}`;
   });
   void refresh();
   setInterval(() => {
-    if (!document.querySelector("#tok:focus")) void refresh();
+    if (!document.querySelector("#tok:focus, #ccPath:focus")) void refresh();
   }, 5e3);
 })();

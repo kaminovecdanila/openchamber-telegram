@@ -14,3 +14,9 @@
   #err { color: #d9534f; min-height: 1.5em; }
   .how { margin-top: 16px; font-size: 13px; opacity: .8; }
   .how code, li code { font-size: 12px; }
+
+#limits{margin-top:18px}
+#limits h2{font-size:14px;margin:0 0 8px}
+#limits .warn{color:var(--oc-warning,#c98a00);margin:6px 0}
+#limits .chk{display:flex;gap:8px;align-items:center;margin:8px 0 4px;cursor:pointer}
+#limits details{margin-top:8px}

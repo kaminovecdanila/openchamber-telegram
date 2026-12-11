@@ -27,6 +27,7 @@ var import_node_http = __toESM(require("node:http"));
 var import_node_fs = __toESM(require("node:fs"));
 var import_node_path = __toESM(require("node:path"));
 var import_node_crypto = __toESM(require("node:crypto"));
+var import_node_os = __toESM(require("node:os"));
 
 // ../node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
@@ -1354,7 +1355,12 @@ function publicStatus() {
     polling: status.polling,
     opencode: !!OC,
     limits: limits.five ? { five: limits.five.pct, week: limits.week && limits.week.pct } : null,
-    limitsError: limits.error
+    limitsError: limits.error,
+    limitsAt: limits.at || null,
+    useClaudeCode: !!state.useClaudeCode,
+    claudeCodePath: state.claudeCodePath || "",
+    claudeCodeFile: limits.source || null,
+    quotaReceived: limits.received || null
   };
 }
 var CLAUDE_PROVIDERS = ["anthropic", "claude-agent", "claude-code"];
@@ -1378,10 +1384,56 @@ async function fetchLimits(access) {
   void checkLimitAlerts();
   return j;
 }
+function claudeCodeFiles() {
+  const dirs = [];
+  if (state.claudeCodePath) dirs.push(state.claudeCodePath);
+  if (process.env.CLAUDE_CONFIG_DIR) dirs.push(process.env.CLAUDE_CONFIG_DIR);
+  dirs.push(import_node_path.default.join(import_node_os.default.homedir(), ".claude"));
+  if (process.platform === "win32") for (const d of "CDEFGH") dirs.push(`${d}:\\.claude`);
+  return [...new Set(dirs)].map((d) => /\.json$/i.test(d) ? d : import_node_path.default.join(d, ".credentials.json"));
+}
+function readClaudeCode() {
+  for (const f of claudeCodeFiles()) {
+    let raw;
+    try {
+      raw = import_node_fs.default.readFileSync(f, "utf8");
+    } catch {
+      continue;
+    }
+    try {
+      const o = JSON.parse(raw).claudeAiOauth;
+      if (o && o.accessToken) return { file: f, access: o.accessToken, expires: toMs(o.expiresAt) || 0, plan: o.subscriptionType || null };
+    } catch {
+    }
+  }
+  return null;
+}
+function currentCred() {
+  if (state.useClaudeCode) {
+    const c = readClaudeCode();
+    limits.source = c ? c.file : null;
+    if (c) return c;
+  }
+  return claudeCred;
+}
 async function refreshLimits() {
+  const cred = currentCred();
+  if (!cred) {
+    if (state.useClaudeCode) limits.error = "\u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0432\u0445\u043E\u0434 Claude Code (.credentials.json) \u2014 \u0443\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u0430\u043F\u043A\u0443 .claude \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u044F";
+    return;
+  }
+  const prev = claudeCred;
+  claudeCred = cred;
+  try {
+    await refreshLimitsWith();
+  } finally {
+    if (state.useClaudeCode) claudeCred = prev;
+  }
+}
+async function refreshLimitsWith() {
   if (!claudeCred) return;
   if (claudeCred.expires && claudeCred.expires < Date.now() + 3e4) {
-    limits.error = "\u0432\u0445\u043E\u0434 \u0432 Claude \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber";
+    limits.error = state.useClaudeCode ? "\u0432\u0445\u043E\u0434 Claude Code \u0438\u0441\u0442\u0451\u043A \u2014 \u043E\u043D \u043E\u0431\u043D\u043E\u0432\u0438\u0442\u0441\u044F, \u043A\u043E\u0433\u0434\u0430 \u0430\u0433\u0435\u043D\u0442 Claude \u0441\u043D\u043E\u0432\u0430 \u043F\u043E\u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442" : "\u0432\u0445\u043E\u0434 \u0432 Claude \u0443\u0441\u0442\u0430\u0440\u0435\u043B \u2014 \u043E\u0442\u043A\u0440\u043E\u0439\u0442\u0435 \xAB\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u0438\u0435\xBB \u0432 OpenChamber";
     return;
   }
   try {
@@ -1391,6 +1443,7 @@ async function refreshLimits() {
   }
 }
 setInterval(() => void refreshLimits(), 5 * 60 * 1e3);
+setTimeout(() => void refreshLimits(), 3e3);
 async function checkLimitAlerts() {
   if (!state.ownerId) return;
   state.limitAlerts = state.limitAlerts || {};
@@ -1436,15 +1489,19 @@ async function onQuota(body) {
   const req = readQuotaProviderRequest(body);
   if (!req) return null;
   const creds = req.input.credentials || {};
-  const oauth = CLAUDE_PROVIDERS.map((p) => creds[p]).find((c) => c && c.type === "oauth" && c.access);
-  if (!oauth) {
-    const hasKey = CLAUDE_PROVIDERS.some((p) => creds[p] && creds[p].type === "api");
-    return {
-      ok: true,
-      data: { ok: false, configured: true, error: hasKey ? "Claude \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D \u043F\u043E API-\u043A\u043B\u044E\u0447\u0443 \u2014 \u0443 \u043A\u043B\u044E\u0447\u0430 \u043D\u0435\u0442 \u043B\u0438\u043C\u0438\u0442\u043E\u0432 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438" : "\u041D\u0435\u0442 \u0432\u0445\u043E\u0434\u0430 \u0432 Claude \u043F\u043E \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0435", usage: null }
-    };
+  let oauth = CLAUDE_PROVIDERS.map((p) => creds[p]).find((c) => c && c.type === "oauth" && c.access);
+  limits.received = Object.entries(creds).map(([id, c]) => `${id}: ${c && c.type ? c.type : "?"} [${Object.keys(c || {}).filter((k2) => k2 !== "type").join(", ")}]`);
+  if (!oauth && state.useClaudeCode) {
+    const c = readClaudeCode();
+    if (c) oauth = { access: c.access, expires: c.expires };
   }
-  claudeCred = { access: oauth.access, expires: oauth.expires || 0 };
+  if (!oauth) {
+    const hasKey = CLAUDE_PROVIDERS.some((p) => creds[p] && creds[p].type === "api" && creds[p].key);
+    const err = hasKey ? "Claude \u0432 OpenCode \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D \u043F\u043E API-\u043A\u043B\u044E\u0447\u0443 \u2014 \u0443 \u043A\u043B\u044E\u0447\u0430 \u043D\u0435\u0442 \u043B\u0438\u043C\u0438\u0442\u043E\u0432 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438. \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \xAB\u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code\xBB \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 Telegram." : "OpenCode \u043D\u0435 \u0445\u0440\u0430\u043D\u0438\u0442 \u0432\u0445\u043E\u0434 \u0432 Claude \u043F\u043E \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0435. \u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \xAB\u0411\u0440\u0430\u0442\u044C \u0432\u0445\u043E\u0434 \u0438\u0437 Claude Code\xBB \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 Telegram.";
+    limits.error = err;
+    return { ok: true, data: { ok: false, configured: true, error: err, usage: null } };
+  }
+  if (!state.useClaudeCode) claudeCred = { access: oauth.access, expires: oauth.expires || 0 };
   try {
     await fetchLimits(oauth.access);
   } catch (e) {
@@ -1485,6 +1542,16 @@ var server = import_node_http.default.createServer(async (req, res) => {
       const result = await onQuota(await readBody(req));
       if (!result) return send(400, { ok: false, error: { message: "bad request" } });
       return send(200, result);
+    }
+    if (url.pathname === "/limits" && req.method === "POST") {
+      const b = JSON.parse(await readBody(req) || "{}");
+      state.useClaudeCode = !!b.useClaudeCode;
+      state.claudeCodePath = String(b.path || "").trim().replace(/^"|"$/g, "");
+      save();
+      limits.error = null;
+      limits.source = null;
+      await refreshLimits();
+      return send(200, publicStatus());
     }
     if (url.pathname === "/status") return send(200, publicStatus());
     if (url.pathname === "/projects" && req.method === "POST") {
